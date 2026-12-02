@@ -1,0 +1,419 @@
+// Internal backend API (spec Part 6). These are this site's endpoints, not Meta Graph endpoints.
+import bcrypt from 'bcryptjs';
+import { db, env, json, redirect, readBody, cookies, setCookie, HttpError, requireUser, getUser, signJwt, verifyJwt,
+  encrypt, decrypt, sha256, randomToken, localDate, requireEnv } from './core.js';
+import { authUrl, exchangeCode, debugToken, graph, graphAll, publicToken, appsecretProof, MetaError, SCOPES } from './meta.js';
+import { syncPage, runDue } from './sync.js';
+
+const routes = [];
+const on = (method, path, fn) => routes.push({ method, re: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
+const uuid = s => /^[0-9a-f-]{36}$/i.test(s || '') ? s : (() => { throw new HttpError(400, 'รหัสไม่ถูกต้อง'); })();
+
+export async function handle(req, res) {
+  try {
+    const url = new URL(req.url, 'http://local');
+    let path = url.pathname;
+    if (path === '/api' || path === '/api/index') path = '/api/' + (url.searchParams.get('path') || '');
+    path = path.replace(/\/+$/, '') || '/';
+    for (const r of routes) {
+      const m = r.method === req.method && path.match(r.re);
+      if (m) return await r.fn(req, res, { params: m.groups || {}, query: Object.fromEntries(url.searchParams) });
+    }
+    throw new HttpError(404, 'ไม่พบ API นี้', 'NOT_FOUND');
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status === 500) console.error(e);
+    json(res, status, { error: { message: status === 500 && !(e instanceof HttpError) ? 'เกิดข้อผิดพลาดภายในระบบ' : e.message, code: e.code || 'ERROR' } });
+  }
+}
+
+/* ===================== Authentication ===================== */
+let _dummy;
+const DUMMY_HASH = () => _dummy || (_dummy = bcrypt.hashSync('not-a-real-password', 10));
+on('POST', '/api/auth/login', async (req, res) => {
+  const { email = '', password = '', remember = false } = await readBody(req);
+  const sql = db();
+  const [u] = await sql`select * from users where email=${String(email).trim()}`;
+  const fail = () => { throw new HttpError(401, 'อีเมลหรือรหัสผ่านไม่ถูกต้อง', 'INVALID_CREDENTIALS'); };
+  if (!u) { await bcrypt.compare(String(password), DUMMY_HASH()); fail(); } // same timing as a real check
+  if (u.locked_until && new Date(u.locked_until) > new Date()) throw new HttpError(429, 'ล็อกอินผิดหลายครั้ง กรุณารอ 15 นาทีแล้วลองใหม่', 'LOCKED');
+  if (!(await bcrypt.compare(String(password), u.password_hash))) {
+    await sql`update users set failed_logins=failed_logins+1, locked_until=case when failed_logins+1>=5 then now()+interval '15 minutes' else null end where id=${u.id}`;
+    fail();
+  }
+  await sql`update users set failed_logins=0, locked_until=null, last_login_at=now() where id=${u.id}`;
+  const seconds = remember ? 30 * 86400 : 12 * 3600;
+  setCookie(res, 'pm_session', await signJwt({ typ: 'session', sub: u.id, email: u.email, name: u.display_name }, seconds), { maxAge: remember ? seconds : undefined });
+  json(res, 200, { user: { id: u.id, email: u.email, name: u.display_name } });
+});
+on('POST', '/api/auth/logout', async (req, res) => { setCookie(res, 'pm_session', '', { maxAge: 0 }); json(res, 200, { ok: true }); });
+on('GET', '/api/auth/session', async (req, res) => {
+  const u = await getUser(req);
+  if (!u) throw new HttpError(401, 'ยังไม่ได้เข้าสู่ระบบ', 'UNAUTHENTICATED');
+  json(res, 200, { user: u });
+});
+
+/* ===================== Bootstrap (everything the dashboard needs, one request) ===================== */
+on('GET', '/api/bootstrap', async (req, res) => {
+  const user = await requireUser(req);
+  const sql = db();
+  const [pages, metrics, posts, jobs, conns, cal] = await Promise.all([
+    sql`select p.id, p.meta_page_id, p.name, p.page_url, p.avatar_url, p.category, p.followers_count::float8 as followers_count, p.status, p.last_synced_at, p.last_sync_error,
+          p.is_demo, p.added_at, s.source_type, s.meta_connection_id, s.has_insights, t.status as token_status, t.data_access_expires_at, t.expires_at as token_expires_at
+        from facebook_pages p
+        left join lateral (select * from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true
+        left join page_tokens t on t.page_id=p.id
+        order by p.added_at`,
+    sql`select page_id, metric_date::text as d, metric_name, metric_value::float8 as v, availability_status as av
+        from page_metrics where metric_date > current_date - 181`,
+    sql`select po.id, po.page_id, po.meta_post_id, po.type, po.message, po.permalink_url, po.thumbnail_url, po.published_at, po.collected_at,
+          v.duration_sec, m.*
+        from posts po
+        left join videos v on v.post_id=po.id
+        left join lateral (
+          select max(metric_value) filter (where metric_name='views')::float8 as views,
+                 max(availability_status::text) filter (where metric_name='views') as views_av,
+                 max(metric_value) filter (where metric_name='reactions')::float8 as reactions,
+                 max(metric_value) filter (where metric_name='comments')::float8 as comments,
+                 max(metric_value) filter (where metric_name='shares')::float8 as shares,
+                 max(last_synced_at) as metrics_at
+          from (select distinct on (metric_name) metric_name, metric_value, availability_status, last_synced_at
+                from post_metrics where post_id=po.id order by metric_name, snapshot_date desc) x) m on true
+        where po.published_at > now() - interval '181 days'
+        order by po.published_at`,
+    sql`select page_id, started_at, job_type, status, message, items_imported, error_code from (
+          select *, row_number() over (partition by page_id order by started_at desc) rn from sync_jobs) j where rn <= 10`,
+    sql`select c.id, c.account_name, c.owner_label, c.status, c.connected_at, c.last_verified_at, c.granted_scopes,
+          min(t.data_access_expires_at) as data_access_expires_at, bool_or(t.status='EXPIRING') as expiring, bool_or(t.status='REVOKED') as revoked
+        from meta_connections c left join page_tokens t on t.meta_connection_id=c.id group by c.id order by c.connected_at`,
+    sql`select id, page_id, title, content_type, scheduled_at, status, notes from content_calendar
+        where scheduled_at > now() - interval '180 days' order by scheduled_at`,
+  ]);
+  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal,
+    metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL) });
+});
+
+/* ===================== Meta connection ===================== */
+async function inviteFromToken(token) {
+  if (!token) return null;
+  const [i] = await db()`select * from connect_invites where token_hash=${sha256(token)} and expires_at > now()`;
+  if (!i) throw new HttpError(403, 'ลิงก์เชิญหมดอายุหรือไม่ถูกต้อง', 'INVITE_INVALID');
+  return i;
+}
+on('GET', '/api/meta/connect', async (req, res, { query }) => {
+  const invite = await inviteFromToken(query.invite);
+  const user = invite ? null : await requireUser(req);
+  requireEnv('META_APP_ID', 'META_APP_SECRET', 'APP_URL');
+  const state = randomToken(18);
+  setCookie(res, 'pm_oauth', await signJwt({ typ: 'oauth', state, invite: query.invite || null, uid: user?.id || null }, 600), { maxAge: 600 });
+  redirect(res, authUrl(state));
+});
+on('GET', '/api/meta/callback', async (req, res, { query }) => {
+  const st = await verifyJwt(cookies(req).pm_oauth || '');
+  setCookie(res, 'pm_oauth', '', { maxAge: 0 });
+  const back = (params, invite) => redirect(res, invite ? `/connect.html?${new URLSearchParams({ ...params, i: invite })}` : `/#connection?${new URLSearchParams(params)}`);
+  if (!st || st.typ !== 'oauth' || st.state !== query.state) return back({ error: 'การยืนยัน OAuth state ไม่ผ่าน กรุณาลองใหม่' }, st?.invite);
+  if (query.error) return back({ error: query.error_description || 'ยกเลิกการอนุญาต' }, st.invite);
+  const invite = await inviteFromToken(st.invite).catch(() => null);
+  if (st.invite && !invite) return back({ error: 'ลิงก์เชิญหมดอายุ' }, st.invite);
+  try {
+    const userToken = await exchangeCode(query.code);
+    const [me, dbg] = await Promise.all([graph('/me', { fields: 'id,name' }, userToken), debugToken(userToken)]);
+    const accounts = await graphAll('/me/accounts', { fields: 'id,name,access_token,tasks,category,picture{url},followers_count,fan_count,link', limit: 100 }, userToken, 500);
+    const sql = db();
+    const [conn] = await sql`
+      insert into meta_connections (meta_user_id, account_name, status, granted_scopes, user_token_ciphertext, connected_by, last_verified_at)
+      values (${me.id}, ${me.name}, 'CONNECTED', ${dbg.scopes}, ${encrypt(userToken)}, ${st.uid}, now())
+      on conflict (meta_user_id) do update set account_name=excluded.account_name, status='CONNECTED', granted_scopes=excluded.granted_scopes,
+        user_token_ciphertext=excluded.user_token_ciphertext, last_verified_at=now(), disconnected_at=null
+      returning id`;
+    // Reconnect: refresh tokens of pages that are already in the system.
+    const existing = await sql`select id, meta_page_id from facebook_pages where meta_page_id = any(${accounts.map(a => a.id)})`;
+    for (const p of existing) {
+      const a = accounts.find(x => x.id === p.meta_page_id);
+      const [hasAuth] = await sql`select 1 from page_sources where page_id=${p.id} and source_type='AUTHORIZED'`;
+      if (!hasAuth) continue;
+      await saveToken(p.id, conn.id, a.access_token);
+      await sql`update page_sources set meta_connection_id=${conn.id}, page_tasks=${a.tasks || []}, has_insights=${dbg.scopes.includes('read_insights')} where page_id=${p.id} and source_type='AUTHORIZED'`;
+      await sql`update facebook_pages set status='CONNECTED', last_sync_error=null where id=${p.id}`;
+      await sql`insert into sync_jobs (page_id, job_type, status, finished_at, message) values (${p.id}, 'RECONNECT', 'SUCCESS', now(), ${'เชื่อมต่อใหม่โดย ' + me.name})`;
+    }
+    const payload = { scopes: dbg.scopes, pages: accounts.map(a => ({ id: a.id, name: a.name, token: a.access_token, tasks: a.tasks || [], category: a.category,
+      picture: a.picture?.data?.url, followers: a.followers_count ?? a.fan_count ?? null, link: a.link })) };
+    const [pend] = await sql`insert into pending_connections (meta_connection_id, invite_id, user_id, payload_ciphertext, expires_at)
+      values (${conn.id}, ${invite?.id || null}, ${st.uid}, ${encrypt(JSON.stringify(payload))}, now() + interval '30 minutes') returning id`;
+    return back({ pending: pend.id, refreshed: existing.length }, st.invite);
+  } catch (e) {
+    console.error('Meta callback failed', e);
+    return back({ error: e instanceof MetaError ? `Meta ตอบกลับว่า: ${e.message}` : 'เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่' }, st.invite);
+  }
+});
+async function saveToken(pageId, connId, token) {
+  let dbg = {};
+  try { dbg = await debugToken(token); } catch { /* keep going */ }
+  await db()`insert into page_tokens (page_id, meta_connection_id, token_ciphertext, status, expires_at, data_access_expires_at, last_checked_at)
+    values (${pageId}, ${connId}, ${encrypt(token)}, 'VALID', ${dbg.expiresAt || null}, ${dbg.dataAccessExpiresAt || null}, now())
+    on conflict (page_id) do update set meta_connection_id=excluded.meta_connection_id, token_ciphertext=excluded.token_ciphertext, status='VALID',
+      expires_at=excluded.expires_at, data_access_expires_at=excluded.data_access_expires_at, last_checked_at=now()`;
+}
+async function loadPending(req, id, inviteToken) {
+  const sql = db();
+  const [p] = await sql`select * from pending_connections where id=${uuid(id)} and expires_at > now()`;
+  if (!p) throw new HttpError(404, 'รายการรอเลือกเพจหมดอายุแล้ว กรุณากด Connect Facebook ใหม่', 'PENDING_EXPIRED');
+  if (p.invite_id) { const i = await inviteFromToken(inviteToken); if (!i || i.id !== p.invite_id) throw new HttpError(403, 'ไม่มีสิทธิ์เข้าถึงรายการนี้', 'FORBIDDEN'); }
+  else await requireUser(req);
+  return { row: p, data: JSON.parse(decrypt(p.payload_ciphertext)) };
+}
+on('GET', '/api/meta/pending/:id', async (req, res, { params, query }) => {
+  const { data } = await loadPending(req, params.id, query.invite);
+  const have = new Set((await db()`select meta_page_id from facebook_pages p join page_sources s on s.page_id=p.id and s.source_type='AUTHORIZED'`).map(r => r.meta_page_id));
+  const insights = data.scopes.includes('read_insights');
+  json(res, 200, { scopes: data.scopes, missingScopes: SCOPES.filter(s => !data.scopes.includes(s)), pages: data.pages.map(p => ({
+    id: p.id, name: p.name, picture: p.picture, followers: p.followers, category: p.category, exists: have.has(p.id),
+    checks: { access: !!p.token, tasks: p.tasks.some(t => ['ANALYZE', 'MANAGE', 'MODERATE', 'CREATE_CONTENT'].includes(t)), insights }, tasks: p.tasks })) });
+});
+on('POST', '/api/meta/select-pages', async (req, res) => {
+  const body = await readBody(req);
+  const { row, data } = await loadPending(req, body.pending, body.invite);
+  const ids = new Set(body.pageIds || []);
+  if (!ids.size) throw new HttpError(400, 'กรุณาเลือกอย่างน้อย 1 เพจ');
+  const sql = db(), user = await getUser(req), created = [];
+  for (const a of data.pages.filter(p => ids.has(p.id))) {
+    const [pg] = await sql`insert into facebook_pages (meta_page_id, name, page_url, avatar_url, category, followers_count, status, added_by)
+      values (${a.id}, ${a.name}, ${a.link || null}, ${a.picture || null}, ${a.category || null}, ${a.followers}, 'CONNECTED', ${user?.id || null})
+      on conflict (meta_page_id) do update set name=excluded.name, status='CONNECTED', last_sync_error=null returning id, name`;
+    await sql`insert into page_sources (page_id, source_type, meta_connection_id, page_tasks, has_insights)
+      values (${pg.id}, 'AUTHORIZED', ${row.meta_connection_id}, ${a.tasks}, ${data.scopes.includes('read_insights')})
+      on conflict (page_id, source_type) do update set meta_connection_id=excluded.meta_connection_id, page_tasks=excluded.page_tasks, has_insights=excluded.has_insights`;
+    await saveToken(pg.id, row.meta_connection_id, a.token);
+    created.push(pg);
+  }
+  await sql`delete from pending_connections where id=${row.id}`;
+  if (row.invite_id) await sql`update connect_invites set used_count=used_count+1 where id=${row.invite_id}`;
+  json(res, 200, { pages: created });
+});
+on('GET', '/api/meta/connections', async (req, res) => {
+  await requireUser(req);
+  const sql = db();
+  const conns = await sql`select id, account_name, owner_label, status, connected_at, last_verified_at, granted_scopes from meta_connections order by connected_at`;
+  const pages = await sql`select p.id, p.name, p.status, p.last_synced_at, s.meta_connection_id from facebook_pages p join page_sources s on s.page_id=p.id and s.source_type='AUTHORIZED'`;
+  json(res, 200, { connections: conns.map(c => ({ ...c, pages: pages.filter(p => p.meta_connection_id === c.id) })) });
+});
+on('POST', '/api/meta/reconnect', async (req, res) => { await requireUser(req); json(res, 200, { url: '/api/meta/connect' }); });
+on('POST', '/api/meta/connections/:id/disconnect', async (req, res, { params }) => {
+  const user = await requireUser(req);
+  const sql = db(), id = uuid(params.id);
+  const [c] = await sql`select * from meta_connections where id=${id}`;
+  if (!c) throw new HttpError(404, 'ไม่พบการเชื่อมต่อ');
+  if (c.user_token_ciphertext) {
+    // Best effort: revoke the app's permissions on Meta's side too.
+    try {
+      const t = decrypt(c.user_token_ciphertext);
+      await fetch(`${process.env.META_GRAPH_BASE || 'https://graph.facebook.com'}/${env.META_GRAPH_VERSION}/me/permissions?${new URLSearchParams({ access_token: t, appsecret_proof: appsecretProof(t) })}`, { method: 'DELETE', signal: AbortSignal.timeout(10000) });
+    } catch { /* ignore */ }
+  }
+  const pages = await sql`select page_id from page_tokens where meta_connection_id=${id}`;
+  await sql`delete from page_tokens where meta_connection_id=${id}`;
+  await sql`update meta_connections set status='DISCONNECTED', user_token_ciphertext=null, disconnected_at=now() where id=${id}`;
+  for (const p of pages) {
+    await sql`update facebook_pages set status='DISCONNECTED' where id=${p.page_id}`;
+    await sql`insert into sync_jobs (page_id, job_type, status, finished_at, message, requested_by) values (${p.page_id}, 'DISCONNECT', 'WARNING', now(), 'ตัดการเชื่อมต่อ ลบ Token แล้ว', ${user.id})`;
+  }
+  json(res, 200, { ok: true, pages: pages.length });
+});
+on('POST', '/api/meta/invites', async (req, res) => {
+  const user = await requireUser(req);
+  const { label = null, days = 7 } = await readBody(req);
+  const token = randomToken(24);
+  const [i] = await db()`insert into connect_invites (token_hash, label, created_by, expires_at)
+    values (${sha256(token)}, ${label}, ${user.id}, now() + make_interval(days => ${Math.min(30, Math.max(1, +days || 7))})) returning expires_at`;
+  json(res, 200, { url: `${env.APP_URL || ''}/connect.html?i=${token}`, expires_at: i.expires_at });
+});
+on('GET', '/api/meta/invite-check', async (req, res, { query }) => {
+  const i = await inviteFromToken(query.i);
+  json(res, 200, { ok: true, label: i.label, expires_at: i.expires_at });
+});
+
+/* ===================== Pages ===================== */
+const parsePageInput = input => {
+  const v = String(input || '').trim();
+  if (/^\d{5,25}$/.test(v)) return v;
+  const m = v.match(/facebook\.com\/(?:profile\.php\?id=(\d+)|(?:pg\/)?([^/?#]+))/i);
+  return m ? (m[1] || decodeURIComponent(m[2])) : null;
+};
+on('GET', '/api/pages', async (req, res) => {
+  await requireUser(req);
+  json(res, 200, { pages: await db()`select p.*, s.source_type from facebook_pages p left join lateral (select source_type from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true order by p.name` });
+});
+on('POST', '/api/pages/public/validate', async (req, res) => {
+  await requireUser(req);
+  const { input } = await readBody(req);
+  const slug = parsePageInput(input);
+  if (!slug) throw new HttpError(400, 'รูปแบบไม่ถูกต้อง ใส่ลิงก์ facebook.com/ชื่อเพจ หรือ Page ID ที่เป็นตัวเลข', 'INVALID_INPUT');
+  try {
+    const p = await graph(`/${encodeURIComponent(slug)}`, { fields: 'id,name,followers_count,fan_count,category,link,picture{url}' }, publicToken());
+    const [dup] = await db()`select name from facebook_pages where meta_page_id=${p.id}`;
+    if (dup) throw new HttpError(409, 'เพจนี้มีอยู่ในระบบแล้ว', 'DUPLICATE');
+    json(res, 200, { ok: true, preview: { meta_page_id: p.id, name: p.name, followers: p.followers_count ?? p.fan_count ?? null, category: p.category, link: p.link, picture: p.picture?.data?.url } });
+  } catch (e) {
+    if (e instanceof HttpError && e.code !== 'CONFIG_MISSING') throw e;
+    // Without Page Public Content Access (or before Meta is configured) lookups fail. Allow adding with a manual name.
+    json(res, 200, { ok: false, manual: true, slug, message: e.code === 'CONFIG_MISSING' ? 'ยังไม่ได้ตั้งค่า Meta App จึงตรวจสอบเพจกับ Facebook ไม่ได้ สามารถเพิ่มโดยตั้งชื่อเองได้' : e instanceof MetaError ? `Meta ไม่อนุญาตให้ดึงข้อมูลเพจนี้ (${e.message}) สามารถเพิ่มโดยตั้งชื่อเองได้ แต่จะยังซิงก์โพสต์ไม่ได้จนกว่าแอปจะได้รับอนุมัติ Page Public Content Access` : e.message });
+  }
+});
+on('POST', '/api/pages/public', async (req, res) => {
+  const user = await requireUser(req);
+  const { meta_page_id, name, followers = null, category = null, link = null, picture = null } = await readBody(req);
+  if (!meta_page_id || !String(name || '').trim()) throw new HttpError(400, 'ต้องระบุ Page ID และชื่อเพจ');
+  const sql = db();
+  const [dup] = await sql`select 1 from facebook_pages where meta_page_id=${String(meta_page_id)}`;
+  if (dup) throw new HttpError(409, 'เพจนี้มีอยู่ในระบบแล้ว', 'DUPLICATE');
+  const [p] = await sql`insert into facebook_pages (meta_page_id, name, followers_count, category, page_url, avatar_url, status, added_by)
+    values (${String(meta_page_id)}, ${String(name).trim()}, ${followers}, ${category}, ${link || `https://www.facebook.com/${meta_page_id}`}, ${picture}, 'PUBLIC', ${user.id}) returning *`;
+  await sql`insert into page_sources (page_id, source_type) values (${p.id}, 'PUBLIC')`;
+  json(res, 201, { page: p });
+});
+on('GET', '/api/pages/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  const sql = db(), id = uuid(params.id);
+  const [p] = await sql`select * from facebook_pages where id=${id}`;
+  if (!p) throw new HttpError(404, 'ไม่พบเพจ');
+  const [sources, metrics, jobs] = await Promise.all([
+    sql`select source_type, meta_connection_id, page_tasks, has_insights from page_sources where page_id=${id}`,
+    sql`select metric_date, metric_name, metric_value, availability_status, last_synced_at from page_metrics where page_id=${id} order by metric_date`,
+    sql`select * from sync_jobs where page_id=${id} order by started_at desc limit 20`]);
+  json(res, 200, { page: p, sources, metrics, jobs });
+});
+on('DELETE', '/api/pages/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  const r = await db()`delete from facebook_pages where id=${uuid(params.id)} returning name`;
+  if (!r.length) throw new HttpError(404, 'ไม่พบเพจ');
+  json(res, 200, { ok: true });
+});
+on('POST', '/api/pages/:id/sync', async (req, res, { params }) => {
+  const user = await requireUser(req);
+  json(res, 200, await syncPage(uuid(params.id), { jobType: 'MANUAL_SYNC', userId: user.id }));
+});
+
+/* ===================== Posts & videos ===================== */
+async function listPosts(query, videosOnly) {
+  const sql = db();
+  const size = Math.min(100, Math.max(1, +query.size || 20)), pageNo = Math.max(1, +query.page_no || 1);
+  const days = Math.min(365, +query.days || 30);
+  const sorts = { views: 'views', date: 'published_at', reactions: 'reactions', comments: 'comments', shares: 'shares' };
+  const sort = sorts[query.sort] || 'views', dir = query.dir === 'asc' ? sql`asc` : sql`desc`;
+  const rows = await sql`
+    with latest as (
+      select po.*, p.name as page_name, s.source_type as page_source,
+        (select metric_value from post_metrics where post_id=po.id and metric_name='views' order by snapshot_date desc limit 1)::float8 as views,
+        (select availability_status::text from post_metrics where post_id=po.id and metric_name='views' order by snapshot_date desc limit 1) as views_av,
+        (select metric_value from post_metrics where post_id=po.id and metric_name='reactions' order by snapshot_date desc limit 1)::float8 as reactions,
+        (select metric_value from post_metrics where post_id=po.id and metric_name='comments' order by snapshot_date desc limit 1)::float8 as comments,
+        (select metric_value from post_metrics where post_id=po.id and metric_name='shares' order by snapshot_date desc limit 1)::float8 as shares
+      from posts po join facebook_pages p on p.id=po.page_id
+      left join lateral (select source_type from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true
+      where po.published_at > now() - make_interval(days => ${days}::int)
+        ${videosOnly ? sql`and po.type in ('video','reel')` : sql``}
+        ${query.page ? sql`and po.page_id=${uuid(query.page)}` : sql``}
+        ${query.type ? sql`and po.type=${query.type}` : sql``}
+        ${query.source ? sql`and s.source_type=${query.source}` : sql``}
+        ${query.q ? sql`and po.message ilike ${'%' + query.q + '%'}` : sql``})
+    select *, count(*) over() as total from latest order by ${sql(sort)} ${dir} nulls last limit ${size} offset ${(pageNo - 1) * size}`;
+  return { total: +(rows[0]?.total || 0), page_no: pageNo, size, items: rows.map(({ total, ...r }) => r) };
+}
+on('GET', '/api/posts', async (req, res, { query }) => { await requireUser(req); json(res, 200, await listPosts(query, false)); });
+on('GET', '/api/videos', async (req, res, { query }) => { await requireUser(req); json(res, 200, await listPosts(query, true)); });
+const getPost = async id => {
+  const [p] = await db()`select po.*, v.duration_sec, v.meta_video_id from posts po left join videos v on v.post_id=po.id where po.id=${uuid(id)}`;
+  if (!p) throw new HttpError(404, 'ไม่พบโพสต์');
+  return p;
+};
+on('GET', '/api/posts/:id', async (req, res, { params }) => { await requireUser(req); json(res, 200, { post: await getPost(params.id) }); });
+on('GET', '/api/videos/:id', async (req, res, { params }) => { await requireUser(req); json(res, 200, { video: await getPost(params.id) }); });
+on('GET', '/api/posts/:id/metrics', async (req, res, { params }) => {
+  await requireUser(req);
+  json(res, 200, { metrics: await db()`select snapshot_date::text as date, metric_name, metric_value::float8 as value, availability_status, metric_definition, last_synced_at
+    from post_metrics where post_id=${uuid(params.id)} order by snapshot_date` });
+});
+
+/* ===================== Analytics ===================== */
+const pageAgg = days => db()`
+  select p.id, p.name, s.source_type, p.followers_count::float8 as followers_count,
+    count(po.id)::int as posts, count(po.id) filter (where po.type in ('video','reel'))::int as videos,
+    (select sum(metric_value) from page_metrics where page_id=p.id and metric_name='page_views' and metric_date > current_date - ${days}::int)::float8 as views,
+    sum(e.eng)::float8 as engagement
+  from facebook_pages p
+  left join lateral (select source_type from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true
+  left join posts po on po.page_id=p.id and po.published_at > now() - make_interval(days => ${days}::int)
+  left join lateral (select sum(v) as eng from (select distinct on (metric_name) metric_value as v from post_metrics
+     where post_id=po.id and metric_name in ('reactions','comments','shares') order by metric_name, snapshot_date desc) z) e on true
+  group by p.id, s.source_type order by p.name`;
+on('GET', '/api/analytics/overview', async (req, res, { query }) => {
+  await requireUser(req);
+  const rows = await pageAgg(Math.min(365, +query.days || 30));
+  const auth = rows.filter(r => r.source_type === 'AUTHORIZED' && r.views != null);
+  json(res, 200, { pages: rows.length, posts: rows.reduce((a, r) => a + r.posts, 0), videos: rows.reduce((a, r) => a + r.videos, 0),
+    views: auth.length ? auth.reduce((a, r) => a + r.views, 0) : null, views_note: 'รวมเฉพาะเพจ Authorized ที่มีข้อมูลยอดวิว',
+    engagement: rows.reduce((a, r) => a + (r.engagement || 0), 0) });
+});
+on('GET', '/api/analytics/pages', async (req, res, { query }) => { await requireUser(req); json(res, 200, { pages: await pageAgg(Math.min(365, +query.days || 30)) }); });
+on('GET', '/api/analytics/posts', async (req, res, { query }) => { await requireUser(req); json(res, 200, await listPosts({ ...query, size: 10, sort: query.sort || 'views' }, false)); });
+on('GET', '/api/analytics/videos', async (req, res, { query }) => { await requireUser(req); json(res, 200, await listPosts({ ...query, size: 10, sort: query.sort || 'views' }, true)); });
+
+/* ===================== Calendar ===================== */
+const TYPES = ['video', 'reel', 'image', 'link', 'text'], CSTATUS = ['DRAFT', 'SCHEDULED', 'PUBLISHED', 'MISSED'];
+function calInput(b) {
+  const title = String(b.title || '').trim();
+  if (!title) throw new HttpError(400, 'กรุณาใส่หัวข้อคอนเทนต์');
+  if (!TYPES.includes(b.content_type)) throw new HttpError(400, 'ประเภทคอนเทนต์ไม่ถูกต้อง');
+  if (!CSTATUS.includes(b.status)) throw new HttpError(400, 'สถานะไม่ถูกต้อง');
+  const at = new Date(b.scheduled_at);
+  if (isNaN(at)) throw new HttpError(400, 'วันที่ไม่ถูกต้อง');
+  return { page_id: uuid(b.page_id), title, content_type: b.content_type, status: b.status, scheduled_at: at, notes: b.notes || null };
+}
+on('GET', '/api/calendar', async (req, res, { query }) => {
+  await requireUser(req);
+  const from = query.from ? new Date(query.from) : new Date(Date.now() - 60 * 864e5), to = query.to ? new Date(query.to) : new Date(Date.now() + 365 * 864e5);
+  json(res, 200, { items: await db()`select * from content_calendar where scheduled_at between ${from} and ${to} order by scheduled_at` });
+});
+on('POST', '/api/calendar', async (req, res) => {
+  const user = await requireUser(req), v = calInput(await readBody(req));
+  const [r] = await db()`insert into content_calendar ${db()({ ...v, created_by: user.id })} returning *`;
+  json(res, 201, { item: r });
+});
+on('PUT', '/api/calendar/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  const v = calInput(await readBody(req));
+  const [r] = await db()`update content_calendar set ${db()(v)}, updated_at=now() where id=${uuid(params.id)} returning *`;
+  if (!r) throw new HttpError(404, 'ไม่พบรายการ');
+  json(res, 200, { item: r });
+});
+on('DELETE', '/api/calendar/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  await db()`delete from content_calendar where id=${uuid(params.id)}`;
+  json(res, 200, { ok: true });
+});
+
+/* ===================== Sync ===================== */
+const isCron = req => env.CRON_SECRET && (req.headers.authorization === `Bearer ${env.CRON_SECRET}` || req.headers['x-cron-secret'] === env.CRON_SECRET);
+on('GET', '/api/sync/status', async (req, res) => {
+  await requireUser(req);
+  json(res, 200, { jobs: await db()`select j.*, p.name as page_name from sync_jobs j left join facebook_pages p on p.id=j.page_id order by started_at desc limit 50` });
+});
+on('POST', '/api/sync/run', async (req, res) => {
+  let user = null;
+  if (!isCron(req)) user = await requireUser(req);
+  const { pageId } = await readBody(req).catch(() => ({}));
+  if (pageId) return json(res, 200, await syncPage(uuid(pageId), { jobType: user ? 'MANUAL_SYNC' : undefined, userId: user?.id }));
+  json(res, 200, await runDue(45000));
+});
+// Vercel Cron calls GET with "Authorization: Bearer $CRON_SECRET"
+on('GET', '/api/cron/sync', async (req, res) => {
+  if (!isCron(req)) throw new HttpError(401, 'Unauthorized');
+  json(res, 200, await runDue(45000));
+});
+on('GET', '/api/health', async (req, res) => {
+  let dbOk = false;
+  try { await db()`select 1`; dbOk = true; } catch { /* reported below */ }
+  json(res, 200, { ok: true, db: dbOk, meta: !!(env.META_APP_ID && env.META_APP_SECRET), appUrl: !!env.APP_URL });
+});

@@ -1,0 +1,93 @@
+// UI state (S) and the data store (D) built from /api/bootstrap.
+import { COLORS, isVid, sum } from './util.js';
+
+export const DAYS = 180, TODAY_I = DAYS - 1;
+export const S = {
+  auth: null, route: 'dashboard', query: {}, range: 30, f: {}, t: {}, modal: null, drawer: null, navOpen: false, pop: null, loading: false, sheet: false,
+  dashMetric: 'views', dashPage: 'all', pmTab: 'all', vMode: 'grid', anTab: 'overview', anSel: null, anMetric: 'engagement', anChart: 'bar',
+  calView: 'month', calCur: new Date(), calPage: 'all', pdTab: 'overview', wiz: { step: 1 }, loginErr: '', loginBusy: false, loadErr: null,
+};
+export const D = { user: null, pages: [], posts: [], conns: [], cal: [], demo: false, metaConfigured: false, today: new Date() };
+
+export const dOf = i => { const d = new Date(D.today); d.setDate(d.getDate() - (TODAY_I - i)); return d; };
+const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TODAY_I - Math.round((D.today - x) / 864e5); };
+
+export function ingest(b) {
+  const [y, m, d] = b.today.split('-').map(Number);
+  D.today = new Date(y, m - 1, d);
+  D.user = b.user; D.demo = b.demo; D.metaConfigured = b.metaConfigured;
+  const byId = new Map();
+  D.pages = b.pages.map((r, k) => {
+    const src = r.source_type || 'PUBLIC';
+    let status = r.status;
+    if (status === 'CONNECTED' && r.token_status === 'EXPIRING') status = 'TOKEN_EXPIRING';
+    const p = {
+      id: r.id, name: r.name, ext: r.meta_page_id, src, status, conn: r.meta_connection_id, fol: r.followers_count, color: COLORS[k % COLORS.length],
+      init: (r.name || '?').replace(/^(เพจ|by )/, '').trim().charAt(0) || '?', avatar: r.avatar_url, url: r.page_url, category: r.category,
+      added: new Date(r.added_at), lastSync: r.last_synced_at ? new Date(r.last_synced_at) : null, error: r.last_sync_error, demo: r.is_demo,
+      permMissing: src === 'AUTHORIZED' && !r.has_insights, tokenStatus: r.token_status, tokenExp: r.data_access_expires_at ? new Date(r.data_access_expires_at) : null,
+      syncing: false, daily: Array.from({ length: DAYS }, () => ({ v: null, e: 0, n: 0 })), fols: Array(DAYS).fill(null), logs: [], failCut: DAYS,
+    };
+    if (status === 'SYNC_FAILED' && p.lastSync) p.failCut = Math.min(DAYS, dayIdx(p.lastSync) + 1);
+    byId.set(p.id, p);
+    return p;
+  });
+  for (const mt of b.metrics) {
+    const p = byId.get(mt.page_id), i = dayIdx(mt.d + 'T00:00:00');
+    if (!p || i < 0 || i >= DAYS) continue;
+    if (mt.metric_name === 'page_views' && mt.av === 'AVAILABLE') p.daily[i].v = mt.v;
+    if (mt.metric_name === 'page_followers' && mt.av === 'AVAILABLE') p.fols[i] = mt.v;
+  }
+  D.posts = [];
+  for (const r of b.posts) {
+    const p = byId.get(r.page_id), day = dayIdx(r.published_at);
+    if (!p || day < 0 || day >= DAYS) continue;
+    const eng = (r.reactions || 0) + (r.comments || 0) + (r.shares || 0);
+    const msg = (r.message || '').trim();
+    const x = {
+      id: r.id, ext: r.meta_post_id, page: r.page_id, day, date: new Date(r.published_at), type: r.type,
+      title: msg ? msg.split('\n')[0].slice(0, 80) : `(${r.type === 'image' ? 'รูปภาพ' : 'โพสต์'}ไม่มีข้อความ)`, msg: msg || '(ไม่มีข้อความ)',
+      views: r.views, viewsAv: r.views_av || 'UNAVAILABLE', reactions: r.reactions, comments: r.comments, shares: r.shares, eng,
+      er: r.views ? eng / r.views : null, duration: r.duration_sec, thumb: r.thumbnail_url, link: r.permalink_url,
+      collected: r.metrics_at ? new Date(r.metrics_at) : new Date(r.collected_at), hue: 220 + (parseInt(r.id.slice(0, 4), 16) % 110),
+    };
+    D.posts.push(x);
+    p.daily[day].e += eng; p.daily[day].n++;
+  }
+  for (const j of b.jobs) { const p = byId.get(j.page_id); if (p) p.logs.push({ t: new Date(j.started_at), job: j.job_type, status: j.status, msg: j.message || '', n: j.items_imported, code: j.error_code }); }
+  D.conns = b.connections.map(c => ({
+    id: c.id, name: c.account_name, owner: c.owner_label || '', status: c.status, connected: new Date(c.connected_at), scopes: c.granted_scopes || [],
+    token: c.status === 'DISCONNECTED' || c.revoked ? 'REVOKED' : c.expiring ? 'EXPIRING' : 'VALID',
+    tokenExp: c.data_access_expires_at ? new Date(c.data_access_expires_at) : null, verified: c.last_verified_at ? new Date(c.last_verified_at) : null,
+  }));
+  D.cal = b.calendar.map(e => ({ id: e.id, page: e.page_id, title: e.title, type: e.content_type, date: new Date(e.scheduled_at), status: e.status, note: e.notes || '' }));
+  if (!S.anSel) S.anSel = new Set(D.pages.map(p => p.id));
+  else S.anSel = new Set([...S.anSel].filter(id => byId.has(id)));
+}
+
+/* ---- data helpers ---- */
+export const pg = id => D.pages.find(p => p.id === id);
+export const connOf = p => D.conns.find(c => c.id === p.conn);
+export const viewsAv = p => (p.src === 'PUBLIC' ? 'NOT_SUPPORTED' : p.permMissing ? 'PERMISSION_REQUIRED' : 'AVAILABLE');
+export const postViewsAv = x => (x.views != null ? 'AVAILABLE' : (viewsAv(pg(x.page)) !== 'AVAILABLE' ? viewsAv(pg(x.page)) : x.viewsAv));
+export const inR = (i, off = 0) => i >= DAYS - S.range * (1 + off) && i < DAYS - S.range * off;
+export function agg(pages, off = 0) {
+  const ids = new Set(pages.map(p => p.id)), ps = D.posts.filter(x => ids.has(x.page) && inR(x.day, off));
+  let views = null;
+  pages.forEach(p => { for (let i = 0; i < DAYS; i++) if (inR(i, off) && p.daily[i].v != null) views = (views || 0) + p.daily[i].v; });
+  const wv = ps.filter(x => x.views != null);
+  return { ps, posts: ps.length, videos: ps.filter(isVid).length, reels: ps.filter(x => x.type === 'reel').length, eng: sum(ps, x => x.eng), views,
+    er: wv.length && sum(wv, x => x.views) ? sum(wv, x => x.eng) / sum(wv, x => x.views) : null, postViews: wv.length ? sum(wv, x => x.views) : null, wv: wv.length };
+}
+export const growth = p => {
+  const first = p.fols.slice(DAYS - S.range).find(v => v != null), last = [...p.fols].reverse().find(v => v != null);
+  return first && last != null ? (last - first) / first : null;
+};
+export const chg = (a, b) => (a == null || !b ? null : (a - b) / b);
+export const rangeDates = () => [dOf(DAYS - S.range), dOf(TODAY_I)];
+export const series = (pages, fn) => {
+  const out = [];
+  for (let i = DAYS - S.range; i < DAYS; i++) { let v = null; pages.forEach(p => { const x = fn(p, i); if (x != null) v = (v || 0) + x; }); out.push(v); }
+  return out;
+};
+export const ISSUE = ['TOKEN_EXPIRING', 'SYNC_FAILED', 'DISCONNECTED'];

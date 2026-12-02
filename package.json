@@ -1,0 +1,25 @@
+{
+  "name": "page-management",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Social Media Control Center: monitor Facebook pages, posts, videos and views from one dashboard",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env scripts/dev-server.mjs",
+    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "user:create": "node --env-file-if-exists=.env scripts/user.mjs create",
+    "user:password": "node --env-file-if-exists=.env scripts/user.mjs password",
+    "user:list": "node --env-file-if-exists=.env scripts/user.mjs list",
+    "user:delete": "node --env-file-if-exists=.env scripts/user.mjs delete",
+    "seed:demo": "node --env-file-if-exists=.env scripts/seed-demo.mjs",
+    "seed:demo:remove": "node --env-file-if-exists=.env scripts/seed-demo.mjs --remove",
+    "keys": "node scripts/keys.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "2.4.3",
+    "jose": "5.9.6",
+    "postgres": "3.4.5"
+  }
+}

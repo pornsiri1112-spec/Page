@@ -1,0 +1,186 @@
+// End-to-end test of the Meta connection and sync flow against a fake Graph API server.
+// Needs a throwaway PostgreSQL database:  TEST_DATABASE_URL=postgres://... npm test
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+
+const DBURL = process.env.TEST_DATABASE_URL;
+const SECRET = 'test-app-secret';
+let revoked = false;
+
+/* ---------- fake Graph API ---------- */
+const proofOk = (u) => { const t = u.searchParams.get('access_token'); return !t || t.includes('|') || u.searchParams.get('appsecret_proof') === crypto.createHmac('sha256', SECRET).update(t).digest('hex'); };
+const day = n => new Date(Date.now() - n * 864e5).toISOString().replace(/\.\d+Z$/, '+0000');
+function graphGet(path, q) {
+  const tok = q.get('access_token') || '';
+  if (path === '/oauth/access_token') return { access_token: q.get('code') ? 'short-user' : 'long-user' };
+  if (path === '/me') return { id: 'u-100', name: 'Test Admin' };
+  if (path === '/debug_token') return { data: { is_valid: !(revoked && q.get('input_token').startsWith('ptoken')), scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights', 'pages_read_user_content', 'business_management'], expires_at: 0, data_access_expires_at: Math.floor(Date.now() / 1000) + 80 * 86400 } };
+  if (path === '/me/accounts') return { data: [
+    { id: 'p-1', name: 'เพจทดสอบหนึ่ง', access_token: 'ptoken-1', tasks: ['ANALYZE', 'MODERATE'], followers_count: 1500 },
+    { id: 'p-2', name: 'เพจทดสอบสอง', access_token: 'ptoken-2', tasks: ['ANALYZE'], followers_count: 300 }] };
+  if (revoked && tok.startsWith('ptoken')) return { error: { message: 'Error validating access token', type: 'OAuthException', code: 190 } };
+  let m;
+  if ((m = path.match(/^\/(p-\d)$/))) return { id: m[1], name: m[1] === 'p-1' ? 'เพจทดสอบหนึ่ง' : 'เพจทดสอบสอง', followers_count: m[1] === 'p-1' ? 1550 : 310, link: 'https://www.facebook.com/' + m[1], category: 'Brand', picture: { data: { url: 'https://example.com/a.png' } } };
+  if ((m = path.match(/^\/(p-\d)\/insights$/))) {
+    if (q.get('metric') === 'page_media_view') return { error: { message: '(#100) The value must be a valid insights metric', type: 'OAuthException', code: 100 } };
+    return { data: [{ name: q.get('metric'), period: 'day', values: [{ value: 100, end_time: day(2) }, { value: 150, end_time: day(1) }, { value: 175, end_time: day(0) }] }] };
+  }
+  if ((m = path.match(/^\/(p-\d)\/published_posts$/))) {
+    if (q.get('after') === 'page2') return { data: [{ id: `${m[1]}_4`, message: 'โพสต์หน้าสอง', created_time: day(5), permalink_url: 'https://www.facebook.com/x/4', reactions: { summary: { total_count: 4 } }, comments: { summary: { total_count: 1 } } }] };
+    return { data: [
+      { id: `${m[1]}_1`, message: 'คลิปทดสอบ', created_time: day(1), permalink_url: 'https://www.facebook.com/x/videos/1', full_picture: 'https://example.com/t.jpg', attachments: { data: [{ media_type: 'video', type: 'video_inline', target: { id: 'vid-' + m[1] } }] }, shares: { count: 7 }, reactions: { summary: { total_count: 50 } }, comments: { summary: { total_count: 5 } } },
+      { id: `${m[1]}_2`, message: 'รูปทดสอบ', created_time: day(2), permalink_url: 'https://www.facebook.com/x/2', attachments: { data: [{ media_type: 'photo', type: 'photo' }] }, reactions: { summary: { total_count: 20 } }, comments: { summary: { total_count: 2 } } },
+      { id: `${m[1]}_3`, created_time: day(3), permalink_url: 'https://www.facebook.com/x/reel/3', attachments: { data: [{ media_type: 'video', type: 'video_inline', target: { id: 'reel-' + m[1] } }] }, reactions: { summary: { total_count: 9 } }, comments: { summary: { total_count: 0 } } }],
+      paging: { next: `${process.env.META_GRAPH_BASE}/v23.0/${m[1]}/published_posts?after=page2&access_token=${encodeURIComponent(tok)}&appsecret_proof=${q.get('appsecret_proof')}` } };
+  }
+  if ((m = path.match(/^\/(p-\d_\d)\/insights$/))) {
+    if (q.get('metric') !== 'post_media_view') return { error: { message: 'bad metric', code: 100 } };
+    return m[1].endsWith('_3') ? { data: [] } : { data: [{ values: [{ value: 1000 + +m[1].slice(-1) }] }] };
+  }
+  if ((m = path.match(/^\/((?:vid|reel)-p-\d)$/))) return { length: 125.4, title: 'วิดีโอ', permalink_url: 'https://www.facebook.com/v/' + m[1], created_time: day(1) };
+  if ((m = path.match(/^\/((?:vid|reel)-p-\d)\/video_insights$/))) return { data: [{ values: [{ value: 777 }] }] };
+  return { error: { message: 'Unknown path ' + path, code: 803 } };
+}
+const graphServer = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://g');
+  res.setHeader('Content-Type', 'application/json');
+  if (req.method === 'POST' && u.pathname === '/') {
+    let body = ''; for await (const c of req) body += c;
+    const f = new URLSearchParams(body), token = f.get('access_token');
+    const proof = crypto.createHmac('sha256', SECRET).update(token).digest('hex');
+    if (f.get('appsecret_proof') !== proof) return res.end(JSON.stringify({ error: { message: 'bad proof', code: 100 } }));
+    const out = JSON.parse(f.get('batch')).map(b => {
+      const ru = new URL('http://g/' + b.relative_url); ru.searchParams.set('access_token', token);
+      const r = graphGet(ru.pathname.replace(/^\/v23\.0/, ''), ru.searchParams);
+      return { code: r.error ? 400 : 200, body: JSON.stringify(r) };
+    });
+    return res.end(JSON.stringify(out));
+  }
+  if (!proofOk(u)) return res.end(JSON.stringify({ error: { message: 'appsecret_proof missing/invalid', code: 100 } }));
+  const r = graphGet(u.pathname.replace(/^\/v23\.0/, ''), u.searchParams);
+  res.statusCode = r.error ? 400 : 200;
+  res.end(JSON.stringify(r));
+});
+
+/* ---------- app under test ---------- */
+let app, A, G, sql, cookie = '';
+async function call(path, { method = 'GET', body, jar = true, headers = {} } = {}) {
+  const r = await fetch(A + path, { method, redirect: 'manual', headers: { ...(jar && cookie ? { cookie } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined });
+  const set = r.headers.getSetCookie?.() || [];
+  return { r, set, json: r.headers.get('content-type')?.includes('json') ? await r.json() : null };
+}
+const cookieOf = (set, name) => set.map(s => s.split(';')[0]).find(s => s.startsWith(name + '='));
+
+test('Meta connect → select → sync → invite → revoke → disconnect', { skip: !DBURL && 'TEST_DATABASE_URL not set' }, async t => {
+  await new Promise(r => graphServer.listen(0, r));
+  G = `http://127.0.0.1:${graphServer.address().port}`;
+  Object.assign(process.env, { DATABASE_URL: DBURL, META_APP_ID: '123', META_APP_SECRET: SECRET, META_GRAPH_BASE: G, META_DIALOG_BASE: 'https://dialog.test',
+    SESSION_SECRET: 'x'.repeat(40), TOKEN_ENC_KEY: crypto.randomBytes(32).toString('base64'), CRON_SECRET: 'cron-secret' });
+  const { handle } = await import('../server/routes.js');
+  const { db } = await import('../server/core.js');
+  app = http.createServer(handle);
+  await new Promise(r => app.listen(0, r));
+  A = `http://127.0.0.1:${app.address().port}`;
+  process.env.APP_URL = A;
+  sql = db();
+  await sql.unsafe('drop schema public cascade; create schema public;');
+  await sql.unsafe(await fs.readFile(new URL('../db/schema.sql', import.meta.url), 'utf8'));
+  const bcrypt = (await import('bcryptjs')).default;
+  await sql`insert into users (email, password_hash, display_name) values ('t@example.com', ${await bcrypt.hash('password123', 4)}, 'Tester')`;
+
+  t.after(async () => { await sql.end(); app.close(); graphServer.close(); });
+
+  const login = await call('/api/auth/login', { method: 'POST', body: { email: 't@example.com', password: 'password123' } });
+  assert.equal(login.r.status, 200);
+  cookie = cookieOf(login.set, 'pm_session');
+
+  // 1. Connect redirects to the Meta dialog with state, and sets the state cookie
+  const c = await call('/api/meta/connect');
+  assert.equal(c.r.status, 302);
+  const dialog = new URL(c.r.headers.get('location'));
+  assert.equal(dialog.origin, 'https://dialog.test');
+  assert.equal(dialog.searchParams.get('redirect_uri'), `${A}/api/meta/callback`);
+  const state = dialog.searchParams.get('state');
+  const oauthCookie = cookieOf(c.set, 'pm_oauth');
+
+  // 2. A callback with the wrong state is rejected
+  const bad = await call(`/api/meta/callback?code=abc&state=wrong`, { headers: { cookie: `${cookie}; ${oauthCookie}` }, jar: false });
+  assert.match(decodeURIComponent(bad.r.headers.get('location')), /error=/);
+
+  // 3. Correct callback → pending list
+  const cb = await call(`/api/meta/callback?code=abc&state=${state}`, { headers: { cookie: `${cookie}; ${oauthCookie}` }, jar: false });
+  const loc = cb.r.headers.get('location');
+  assert.match(loc, /^\/#connection\?pending=/);
+  const pending = new URLSearchParams(loc.split('?')[1]).get('pending');
+  const pl = await call(`/api/meta/pending/${pending}`);
+  assert.equal(pl.json.pages.length, 2);
+  assert.equal(pl.json.pages[0].token, undefined, 'tokens must never reach the browser');
+  assert.ok(pl.json.pages.every(p => p.checks.insights));
+
+  // 4. Select one page, then sync it
+  const sel = await call('/api/meta/select-pages', { method: 'POST', body: { pending, pageIds: ['p-1'] } });
+  assert.equal(sel.json.pages.length, 1);
+  const pageId = sel.json.pages[0].id;
+  const [tok] = await sql`select token_ciphertext from page_tokens where page_id=${pageId}`;
+  assert.ok(!tok.token_ciphertext.toString('utf8').includes('ptoken'), 'token stored encrypted');
+  const sync = await call('/api/sync/run', { method: 'POST', body: { pageId } });
+  assert.equal(sync.json.ok, true, JSON.stringify(sync.json));
+  assert.equal(sync.json.items, 4, 'paginates published_posts');
+
+  const posts = await sql`select meta_post_id, type from posts order by meta_post_id`;
+  assert.deepEqual(posts.map(p => p.type), ['video', 'image', 'reel', 'text']);
+  const views = Object.fromEntries((await sql`select p.meta_post_id, m.metric_value::int as v, m.availability_status as av from post_metrics m join posts p on p.id=m.post_id where metric_name='views'`).map(r => [r.meta_post_id, r]));
+  assert.equal(views['p-1_1'].v, 1001);
+  assert.equal(views['p-1_3'].v, 777, 'reel falls back to video_insights views');
+  assert.equal(views['p-1_4'].v, 1004);
+  const [shares] = await sql`select metric_value::int as v from post_metrics m join posts p on p.id=m.post_id where p.meta_post_id='p-1_2' and metric_name='shares'`;
+  assert.equal(shares.v, 0, 'missing shares field means zero shares');
+  const [vid] = await sql`select duration_sec, is_reel from videos where meta_video_id='reel-p-1'`;
+  assert.deepEqual(vid, { duration_sec: 125, is_reel: true });
+  const pv = await sql`select metric_value::int as v from page_metrics where page_id=${pageId} and metric_name='page_views' order by metric_date`;
+  assert.deepEqual(pv.map(r => r.v), [100, 150, 175], 'page views fall back to the second metric name');
+  const [pg] = await sql`select status, followers_count::int as f from facebook_pages where id=${pageId}`;
+  assert.deepEqual(pg, { status: 'CONNECTED', f: 1550 });
+
+  // 5. Bootstrap returns the data and no secrets
+  const boot = await call('/api/bootstrap');
+  assert.equal(boot.json.posts.length, 4);
+  assert.ok(!JSON.stringify(boot.json).includes('ptoken'));
+
+  // 6. Invite link: connect without a login
+  const inv = await call('/api/meta/invites', { method: 'POST', body: {} });
+  const it = new URL(inv.json.url).searchParams.get('i');
+  const ic = await call(`/api/meta/connect?invite=${it}`, { jar: false });
+  assert.equal(ic.r.status, 302);
+  const st2 = new URL(ic.r.headers.get('location')).searchParams.get('state');
+  const cb2 = await call(`/api/meta/callback?code=x&state=${st2}`, { headers: { cookie: cookieOf(ic.set, 'pm_oauth') }, jar: false });
+  const l2 = cb2.r.headers.get('location');
+  assert.match(l2, /^\/connect\.html\?pending=.*&i=/);
+  const p2 = new URLSearchParams(l2.split('?')[1]).get('pending');
+  assert.equal((await call(`/api/meta/pending/${p2}`, { jar: false })).r.status, 403, 'pending needs the invite token');
+  const sel2 = await call('/api/meta/select-pages', { method: 'POST', jar: false, body: { pending: p2, invite: it, pageIds: ['p-2'] } });
+  assert.equal(sel2.json.pages[0].name, 'เพจทดสอบสอง');
+
+  // 7. Cron endpoint syncs due pages; requires the secret
+  assert.equal((await call('/api/cron/sync', { jar: false })).r.status, 401);
+  const cron = await call('/api/cron/sync', { jar: false, headers: { authorization: 'Bearer cron-secret' } });
+  assert.equal(cron.json.synced.length, 1);
+
+  // 8. Revoked token → SYNC_FAILED, data kept
+  revoked = true;
+  const fail = await call(`/api/pages/${pageId}/sync`, { method: 'POST' });
+  assert.equal(fail.json.ok, false);
+  const [pf] = await sql`select status from facebook_pages where id=${pageId}`;
+  assert.equal(pf.status, 'SYNC_FAILED');
+  assert.equal((await sql`select count(*)::int as n from posts where page_id=${pageId}`)[0].n, 4);
+
+  // 9. Disconnect removes tokens
+  revoked = false;
+  const [conn] = await sql`select id from meta_connections`;
+  await call(`/api/meta/connections/${conn.id}/disconnect`, { method: 'POST' });
+  assert.equal((await sql`select count(*)::int as n from page_tokens`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from facebook_pages where status='DISCONNECTED'`)[0].n, 2);
+});
