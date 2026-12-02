@@ -1,6 +1,6 @@
 # Page Management · Social Media Control Center
 
-ระบบดูแลเพจ Facebook แบบครบวงจร: ดูภาพรวมทุกเพจ, นับวิดีโอ/Reels ที่ลง, ตรวจสอบโพสต์ และยอดวิวรายโพสต์
+ระบบดูแลเพจ Facebook แบบครบวงจร: ดูภาพรวมทุกเพจ, นับวิดีโอ/Reels ที่ลง, ตรวจสอบโพสต์ ยอดวิวรายโพสต์ และ**สร้าง/ตั้งเวลาโพสต์** (ข้อความ, รูปเดียว/หลายรูป, วิดีโอ, Reels)
 คนในทีมเข้าดูด้วยอีเมลและรหัสผ่าน **ไม่ต้องอยู่ในเพจ และไม่ต้องล็อกอิน Facebook**
 แอดมินเพจเชื่อมต่อกับ Meta แค่ครั้งเดียว แล้วระบบจะดึงข้อมูลเองทุกชั่วโมง
 
@@ -15,6 +15,7 @@
 4. [สร้างบัญชีผู้ใช้ 5 คน](#4-สร้างบัญชีผู้ใช้)
 5. [ซิงก์อัตโนมัติทุกชั่วโมง](#5-ซิงก์อัตโนมัติทุกชั่วโมง)
 6. [การเชื่อมต่อเพจ 3 แบบ](#6-การเชื่อมต่อเพจ-3-แบบ)
+6.1 [ตั้งเวลาโพสต์](#61-ตั้งเวลาโพสต์)
 7. [พัฒนาในเครื่อง (local)](#7-พัฒนาในเครื่อง)
 8. [โครงสร้างโค้ด](#8-โครงสร้างโค้ด)
 9. [API](#9-internal-api)
@@ -56,6 +57,8 @@ GitHub Actions ทุกชั่วโมง ──► /api/sync/run ──► 
    | `TOKEN_ENC_KEY` | จาก `npm run keys` (**ถ้าเปลี่ยน Token เดิมจะถอดรหัสไม่ได้ ต้อง Reconnect ทุกเพจ**) |
    | `CRON_SECRET` | จาก `npm run keys` |
    | `META_GRAPH_VERSION` | ไม่บังคับ ค่าเริ่มต้น `v23.0` |
+   | `BLOB_READ_WRITE_TOKEN` | ใส่ให้อัตโนมัติเมื่อเปิด **Vercel Blob** (Storage → Create → Blob → Connect) ใช้เก็บรูป/วิดีโอสำหรับโพสต์ |
+   | `SCHEDULE_MAX_DAYS` | ไม่บังคับ ตั้งเวลาล่วงหน้าได้สูงสุดกี่วัน ค่าเริ่มต้น `29` |
 
 5. **สร้างตาราง:** ในเครื่อง ตั้ง `DATABASE_URL` ใน `.env` ให้ชี้ฐานข้อมูลจริง แล้วรัน
    ```bash
@@ -70,11 +73,11 @@ GitHub Actions ทุกชั่วโมง ──► /api/sync/run ──► 
 2. **App settings → Basic:** คัดลอก App ID และ App Secret ไปใส่ใน Vercel · ใส่ App Domains = โดเมนของเว็บ · ใส่ Privacy Policy URL
 3. เพิ่ม product **Facebook Login for Business** (หรือ Facebook Login) → Settings →
    **Valid OAuth Redirect URIs:** `https://<APP_URL>/api/meta/callback`
-4. สิทธิ์ที่ระบบขอ: `pages_show_list`, `pages_read_engagement`, `read_insights`, `pages_read_user_content`, `business_management`
+4. สิทธิ์ที่ระบบขอ: `pages_show_list`, `pages_read_engagement`, `read_insights`, `pages_read_user_content`, `pages_manage_posts` (สำหรับโพสต์/ตั้งเวลาโพสต์), `business_management`
 5. **Development mode:** ใช้ได้ทันที แต่เฉพาะคนที่มี Role ในแอป (Admin/Developer/Tester)
    → เพิ่มบัญชีแอดมินเพจทุกคนที่จะกดเชื่อมใน App Roles ระหว่างทดสอบ
 6. **Live mode (เชื่อมเพจของพนักงาน/ลูกค้าที่ไม่มี Role):** ต้องผ่าน **Business Verification** และ **App Review** ของแต่ละสิทธิ์ข้างบน
-   (อัดวิดีโอสาธิตการกด Connect → เลือกเพจ → เห็นยอดวิวในแดชบอร์ด)
+   (อัดวิดีโอสาธิตการกด Connect → เลือกเพจ → เห็นยอดวิวในแดชบอร์ด และสาธิตการสร้างโพสต์ตั้งเวลา สำหรับ `pages_manage_posts`)
 
 ## 4. สร้างบัญชีผู้ใช้
 
@@ -111,6 +114,21 @@ Workflow อยู่ที่ `.github/workflows/sync.yml` (กด Run workflow
 
 Token ไม่ผูกกับคนที่เข้ามาดู ถ้า Token หลุด (เปลี่ยนรหัสผ่าน, ถอนสิทธิ์, Checkpoint) เพจจะขึ้น **ซิงก์ล้มเหลว** และแจ้งเตือนในกระดิ่ง ให้แอดมินคนนั้นกด **Reconnect** ครั้งเดียว ข้อมูลเดิมไม่หาย
 
+### 6.1 ตั้งเวลาโพสต์
+
+- เปิดได้จาก **Content Calendar → สร้างโพสต์**, **Page Detail → สร้างโพสต์ / แท็บโพสต์ตั้งเวลา** หรือไอคอนดินสอในตารางจัดการเพจ
+- ทุกคนที่ล็อกอินได้ โพสต์ได้เท่ากัน · ทุกการสร้าง/แก้ไข/ยกเลิกถูกบันทึกในประวัติ (`scheduled_post_logs`) พร้อมชื่อผู้ทำ
+- เลือกได้หลายเพจในครั้งเดียว (ระบบโพสต์แยกในแต่ละเพจ)
+- **Meta เป็นผู้ถือโพสต์และเผยแพร่ให้เองตามเวลา** (`published=false` + `scheduled_publish_time`) จึงตรงเวลาแม้เซิร์ฟเวอร์ของเราจะล่ม และโพสต์จะเห็นใน Meta Business Suite ของเพจด้วย
+  ระบบตรวจสถานะหลังถึงเวลาทุกชั่วโมง (หรือกด "ตรวจสอบสถานะ") แล้วบันทึกเป็น เผยแพร่แล้ว / ล้มเหลว พร้อมลิงก์โพสต์
+- ตั้งเวลาล่วงหน้าอย่างน้อย 10 นาที ไม่เกิน `SCHEDULE_MAX_DAYS` วัน
+- **แก้ไข** = ลบโพสต์เดิมออกจากคิวของ Meta แล้วส่งเวอร์ชันใหม่ (Meta ไม่ให้เปลี่ยนไฟล์ของโพสต์ที่ตั้งเวลาไว้) · **ยกเลิก** = ลบออกจากคิวของ Meta
+- รูปแบบที่ใช้กับ Meta: ข้อความ/ลิงก์ → `/{page}/feed` · รูปเดียว → `/{page}/photos` · หลายรูป → อัปโหลด `/{page}/photos` แบบ unpublished แล้ว `/{page}/feed` + `attached_media` · วิดีโอ → `/{page}/videos` (`file_url`) · Reels → `/{page}/video_reels` start → upload (`file_url`) → finish
+- **เงื่อนไข:** เพจต้องเชื่อมแบบ Authorized และแอดมินเพจต้องอนุญาต `pages_manage_posts` และมีสิทธิ์ CREATE_CONTENT
+  เพจที่เชื่อมไว้ก่อนเวอร์ชันนี้ ต้องกด **Reconnect** หนึ่งครั้ง (เพจที่ยังไม่มีสิทธิ์จะแสดงเป็นสีจางในหน้าสร้างโพสต์)
+- **ไฟล์:** เบราว์เซอร์อัปโหลดตรงไปที่ Vercel Blob (ไม่ผ่าน function จึงส่งวิดีโอใหญ่ได้ถึง 1GB) โดยโหลดไลบรารีอัปโหลดของ Vercel จาก `esm.sh` ตอนเลือกไฟล์ · ไฟล์ถูกลบอัตโนมัติ 2 วันหลังเผยแพร่หรือเมื่อยกเลิก
+  ตอนพัฒนาในเครื่องไฟล์เก็บที่ `./uploads` (แต่ Meta ดึงไฟล์จาก localhost ไม่ได้ ต้องทดสอบโพสต์จริงบน Vercel)
+
 ## 7. พัฒนาในเครื่อง
 
 ```bash
@@ -137,13 +155,15 @@ server/core.js          config, DB, cookies, AES-GCM, JWT session
 server/meta.js          Graph API client (appsecret_proof, batch, pagination, metric fallback)
 server/sync.js          ดึงเพจ/โพสต์/วิดีโอ/เมตริก → ฐานข้อมูล
 server/routes.js        Internal API ทั้งหมด (สเปก Part 6)
+server/publish.js       โพสต์/ตั้งเวลาโพสต์ไป Meta, ยกเลิก, ตรวจสถานะ
 db/schema.sql           12 ตารางตามสเปก Part 7 + connect_invites, pending_connections
 public/index.html       แอปหลัก
 public/connect.html     หน้าลิงก์เชิญสำหรับเจ้าของเพจ
 public/app.css          Design tokens + components (สเปก Part 1)
 public/js/components.js Shared components 20 ตัว (AppSidebar, KPIStatCard, DataTable, ...)
 public/js/screens.js    Screen 00–08
-public/js/main.js       routing, actions, data loading
+public/js/publishing.js หน้าสร้างโพสต์ และรายละเอียดโพสต์ตั้งเวลา
+public/js/main.js       routing, actions, data loading, อัปโหลดไฟล์
 scripts/                migrate, user, keys, seed-demo, dev-server
 test/                   integration test กับ Graph API จำลอง
 ```
@@ -161,6 +181,8 @@ test/                   integration test กับ Graph API จำลอง
 | Videos | `GET /api/videos` · `GET /api/videos/:id` |
 | Analytics | `GET /api/analytics/overview` · `/pages` · `/posts` · `/videos` (`?days=30`) |
 | Calendar | `GET /api/calendar` · `POST /api/calendar` · `PUT /api/calendar/:id` · `DELETE /api/calendar/:id` |
+| Scheduled posts | `GET /api/scheduled` · `POST /api/scheduled` (`pageIds[]`, `kind`, `message`, `link_url`, `title`, `media[]`, `scheduled_at` หรือ `null` = ทันที) · `PUT /api/scheduled/:id` · `POST /api/scheduled/:id/cancel` · `POST /api/scheduled/:id/retry` · `POST /api/scheduled/check` · `GET /api/scheduled/:id/logs` |
+| Media | `POST /api/media/blob-token` (Vercel Blob client upload) · `POST /api/media/upload` (เฉพาะ local) |
 | Sync | `GET /api/sync/status` · `POST /api/sync/run` (session หรือ `Authorization: Bearer $CRON_SECRET`) · `GET /api/cron/sync` |
 | อื่นๆ | `GET /api/bootstrap` (ข้อมูลทั้งหมดที่แดชบอร์ดใช้) · `GET /api/health` |
 
@@ -173,5 +195,7 @@ Endpoint เหล่านี้เป็นของเว็บเรา ไ�
 - **ข้อมูลย้อนหลัง:** ซิงก์ครั้งแรกดึงโพสต์ย้อนหลัง `INITIAL_SYNC_DAYS` (ค่าเริ่มต้น 90 วัน) · กราฟผู้ติดตามและประวัติยอดวิวรายโพสต์เริ่มเก็บตั้งแต่วันที่เชื่อมต่อ
 - **Reels ที่ไม่ขึ้นใน Feed** ของเพจ (ไม่อยู่ใน `published_posts`) ยังไม่ถูกดึง
 - **Public Page** ต้องได้ Page Public Content Access จาก Meta ก่อน และไม่มียอดวิวไม่ว่ากรณีใด
-- **Content Calendar** เป็นการวางแผนเท่านั้น ไม่ได้โพสต์ไป Facebook
+- **Content Calendar → เพิ่มแผนคอนเทนต์** เป็นการวางแผนเท่านั้น ส่วน **สร้างโพสต์** คือโพสต์จริง
+- **ตั้งเวลาโพสต์ยังไม่ได้ทดสอบกับ Meta จริง** (ผ่านการทดสอบกับ Graph API จำลองทุกประเภทโพสต์) โดยเฉพาะ Reels ที่ Meta มีเงื่อนไขไฟล์เข้มงวด (แนวตั้ง 9:16, 3–90 วินาที)
+- เพจ **Public** ตั้งเวลาโพสต์ไม่ได้
 - **ลืมรหัสผ่าน:** ยังไม่มีระบบส่งอีเมล ผู้ดูแลรีเซ็ตด้วย `npm run user:password`

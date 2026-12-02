@@ -225,3 +225,53 @@ CREATE TABLE IF NOT EXISTS pending_connections (
   expires_at          timestamptz NOT NULL,
   created_at          timestamptz NOT NULL DEFAULT now()
 );
+
+-- ===================== Scheduled publishing (v1.1) =====================
+ALTER TABLE page_sources ADD COLUMN IF NOT EXISTS can_publish boolean NOT NULL DEFAULT false;  -- pages_manage_posts + CREATE_CONTENT
+DO $$ BEGIN
+  CREATE TYPE scheduled_status AS ENUM ('PENDING','SCHEDULED','PROCESSING','PUBLISHED','FAILED','CANCELLED');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+  CREATE TYPE publish_kind AS ENUM ('text','image','multi_image','video','reel');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+-- One row per page. Posting the same content to several pages creates rows sharing group_id.
+-- PENDING: saved, not yet accepted by Meta · SCHEDULED: Meta holds it until scheduled_at
+-- PROCESSING: Meta is processing a video/reel · PUBLISHED · FAILED (see error_message) · CANCELLED
+CREATE TABLE IF NOT EXISTS scheduled_posts (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_id        uuid NOT NULL,
+  page_id         uuid NOT NULL REFERENCES facebook_pages(id) ON DELETE CASCADE,
+  kind            publish_kind NOT NULL,
+  message         text,
+  link_url        text,
+  title           text,
+  media           jsonb NOT NULL DEFAULT '[]',   -- [{url, type, name, size}]
+  scheduled_at    timestamptz,                   -- NULL = publish immediately
+  status          scheduled_status NOT NULL DEFAULT 'PENDING',
+  meta_object_id  text,                          -- post / photo / video id returned by Meta
+  meta_post_id    text,
+  permalink_url   text,
+  error_code      text,
+  error_message   text,
+  media_cleaned   boolean NOT NULL DEFAULT false,
+  created_by      uuid REFERENCES users(id) ON DELETE SET NULL,
+  updated_by      uuid REFERENCES users(id) ON DELETE SET NULL,
+  submitted_at    timestamptz,
+  published_at    timestamptz,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS scheduled_posts_status_idx ON scheduled_posts (status, scheduled_at);
+CREATE INDEX IF NOT EXISTS scheduled_posts_page_idx ON scheduled_posts (page_id, scheduled_at);
+
+-- Audit trail: who created, edited, cancelled or retried each scheduled post.
+CREATE TABLE IF NOT EXISTS scheduled_post_logs (
+  id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  scheduled_post_id  uuid NOT NULL REFERENCES scheduled_posts(id) ON DELETE CASCADE,
+  user_id            uuid REFERENCES users(id) ON DELETE SET NULL,
+  action             text NOT NULL,              -- CREATE | UPDATE | SUBMIT | CANCEL | RETRY | PUBLISHED | FAILED
+  detail             text,
+  created_at         timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS scheduled_post_logs_idx ON scheduled_post_logs (scheduled_post_id, created_at);

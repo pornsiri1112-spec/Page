@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 const DBURL = process.env.TEST_DATABASE_URL;
 const SECRET = 'test-app-secret';
 let revoked = false;
+const writes = []; let seq = 0;
 
 /* ---------- fake Graph API ---------- */
 const proofOk = (u) => { const t = u.searchParams.get('access_token'); return !t || t.includes('|') || u.searchParams.get('appsecret_proof') === crypto.createHmac('sha256', SECRET).update(t).digest('hex'); };
@@ -17,9 +18,9 @@ function graphGet(path, q) {
   const tok = q.get('access_token') || '';
   if (path === '/oauth/access_token') return { access_token: q.get('code') ? 'short-user' : 'long-user' };
   if (path === '/me') return { id: 'u-100', name: 'Test Admin' };
-  if (path === '/debug_token') return { data: { is_valid: !(revoked && q.get('input_token').startsWith('ptoken')), scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights', 'pages_read_user_content', 'business_management'], expires_at: 0, data_access_expires_at: Math.floor(Date.now() / 1000) + 80 * 86400 } };
+  if (path === '/debug_token') return { data: { is_valid: !(revoked && q.get('input_token').startsWith('ptoken')), scopes: ['pages_show_list', 'pages_read_engagement', 'read_insights', 'pages_read_user_content', 'pages_manage_posts', 'business_management'], expires_at: 0, data_access_expires_at: Math.floor(Date.now() / 1000) + 80 * 86400 } };
   if (path === '/me/accounts') return { data: [
-    { id: 'p-1', name: 'เพจทดสอบหนึ่ง', access_token: 'ptoken-1', tasks: ['ANALYZE', 'MODERATE'], followers_count: 1500 },
+    { id: 'p-1', name: 'เพจทดสอบหนึ่ง', access_token: 'ptoken-1', tasks: ['ANALYZE', 'CREATE_CONTENT', 'MODERATE'], followers_count: 1500 },
     { id: 'p-2', name: 'เพจทดสอบสอง', access_token: 'ptoken-2', tasks: ['ANALYZE'], followers_count: 300 }] };
   if (revoked && tok.startsWith('ptoken')) return { error: { message: 'Error validating access token', type: 'OAuthException', code: 190 } };
   let m;
@@ -40,6 +41,9 @@ function graphGet(path, q) {
     if (q.get('metric') !== 'post_media_view') return { error: { message: 'bad metric', code: 100 } };
     return m[1].endsWith('_3') ? { data: [] } : { data: [{ values: [{ value: 1000 + +m[1].slice(-1) }] }] };
   }
+  if ((m = path.match(/^\/(p-1_(?:feed|ps)\d+)$/))) return { is_published: true, permalink_url: 'https://www.facebook.com/p-1/posts/' + m[1] };
+  if ((m = path.match(/^\/(photo\d+)$/))) return { page_story_id: 'p-1_ps' + m[1].slice(5) };
+  if ((m = path.match(/^\/((?:video|reelv)\d+)$/))) return { published: true, status: { video_status: 'ready', publishing_phase: { status: 'complete' } }, permalink_url: '/p-1/videos/' + m[1] + '/' };
   if ((m = path.match(/^\/((?:vid|reel)-p-\d)$/))) return { length: 125.4, title: 'วิดีโอ', permalink_url: 'https://www.facebook.com/v/' + m[1], created_time: day(1) };
   if ((m = path.match(/^\/((?:vid|reel)-p-\d)\/video_insights$/))) return { data: [{ values: [{ value: 777 }] }] };
   return { error: { message: 'Unknown path ' + path, code: 803 } };
@@ -59,6 +63,26 @@ const graphServer = http.createServer(async (req, res) => {
     });
     return res.end(JSON.stringify(out));
   }
+  if (req.method === 'POST' && u.pathname.startsWith('/video-upload/')) {
+    writes.push({ method: 'RUPLOAD', path: u.pathname, auth: req.headers.authorization, file_url: req.headers.file_url });
+    return res.end(JSON.stringify({ success: true }));
+  }
+  if (req.method === 'POST' || req.method === 'DELETE') {
+    let body = ''; for await (const c of req) body += c;
+    const f = { ...Object.fromEntries(u.searchParams), ...Object.fromEntries(new URLSearchParams(body)) }, p = u.pathname.replace(/^\/v23\.0/, '');
+    if (f.appsecret_proof !== crypto.createHmac('sha256', SECRET).update(f.access_token).digest('hex')) return res.end(JSON.stringify({ error: { message: 'bad proof', code: 100 } }));
+    writes.push({ method: req.method, path: p, params: f });
+    let r;
+    if (req.method === 'DELETE') r = { success: true };
+    else if (p === '/me/permissions') r = { success: true };
+    else if (/\/feed$/.test(p)) r = { id: 'p-1_feed' + (++seq) };
+    else if (/\/photos$/.test(p)) { const id = 'photo' + (++seq); r = f.published === 'true' ? { id, post_id: 'p-1_ps' + seq } : { id }; }
+    else if (/\/videos$/.test(p)) r = { id: 'video' + (++seq) };
+    else if (/\/video_reels$/.test(p)) r = f.upload_phase === 'start' ? { video_id: 'reelv' + (++seq), upload_url: `https://rupload.facebook.com/video-upload/v23.0/reelv${seq}` } : { success: true };
+    else r = { error: { message: 'unknown write ' + p, code: 803 } };
+    res.statusCode = r.error ? 400 : 200;
+    return res.end(JSON.stringify(r));
+  }
   if (!proofOk(u)) return res.end(JSON.stringify({ error: { message: 'appsecret_proof missing/invalid', code: 100 } }));
   const r = graphGet(u.pathname.replace(/^\/v23\.0/, ''), u.searchParams);
   res.statusCode = r.error ? 400 : 200;
@@ -77,7 +101,7 @@ const cookieOf = (set, name) => set.map(s => s.split(';')[0]).find(s => s.starts
 test('Meta connect → select → sync → invite → revoke → disconnect', { skip: !DBURL && 'TEST_DATABASE_URL not set' }, async t => {
   await new Promise(r => graphServer.listen(0, r));
   G = `http://127.0.0.1:${graphServer.address().port}`;
-  Object.assign(process.env, { DATABASE_URL: DBURL, META_APP_ID: '123', META_APP_SECRET: SECRET, META_GRAPH_BASE: G, META_DIALOG_BASE: 'https://dialog.test',
+  Object.assign(process.env, { DATABASE_URL: DBURL, META_APP_ID: '123', META_APP_SECRET: SECRET, META_GRAPH_BASE: G, META_GRAPH_VIDEO_BASE: G, META_RUPLOAD_BASE: G, META_DIALOG_BASE: 'https://dialog.test',
     SESSION_SECRET: 'x'.repeat(40), TOKEN_ENC_KEY: crypto.randomBytes(32).toString('base64'), CRON_SECRET: 'cron-secret' });
   const { handle } = await import('../server/routes.js');
   const { db } = await import('../server/core.js');
@@ -169,7 +193,77 @@ test('Meta connect → select → sync → invite → revoke → disconnect', { 
   const cron = await call('/api/cron/sync', { jar: false, headers: { authorization: 'Bearer cron-secret' } });
   assert.equal(cron.json.synced.length, 1);
 
-  // 8. Revoked token → SYNC_FAILED, data kept
+  // 8. Scheduled publishing
+  const [p2row] = await sql`select id from facebook_pages where meta_page_id='p-2'`;
+  const inHour = new Date(Date.now() + 3600e3).toISOString(), media = n => Array.from({ length: n }, (_, i) => ({ url: `${A}/uploads/f${i}.jpg`, type: 'image/jpeg', name: `f${i}.jpg` }));
+  const post = body => call('/api/scheduled', { method: 'POST', body });
+  const lastWrite = re => [...writes].reverse().find(w => re.test(w.path));
+
+  const txt = await post({ pageIds: [pageId, p2row.id], kind: 'text', message: 'สวัสดี', link_url: 'https://example.com', scheduled_at: inHour });
+  assert.equal(txt.json.results[0].status, 'SCHEDULED', JSON.stringify(txt.json));
+  assert.equal(txt.json.results[1].status, 'FAILED', 'page without CREATE_CONTENT task cannot publish');
+  assert.match(txt.json.results[1].message, /สิทธิ์โพสต์/);
+  const fw = lastWrite(/\/p-1\/feed$/);
+  assert.equal(fw.params.published, 'false');
+  assert.equal(+fw.params.scheduled_publish_time, Math.floor(new Date(inHour) / 1000));
+  assert.equal(fw.params.link, 'https://example.com');
+
+  const img = await post({ pageIds: [pageId], kind: 'image', message: 'รูปเดียว', media: media(1) });
+  assert.equal(img.json.results[0].status, 'PUBLISHED');
+  const [imgRow] = await sql`select permalink_url, meta_post_id from scheduled_posts where id=${img.json.results[0].id}`;
+  assert.match(imgRow.permalink_url, /^https:\/\/www\.facebook\.com\//);
+
+  const multi = await post({ pageIds: [pageId], kind: 'image', message: 'หลายรูป', media: media(3), scheduled_at: inHour });
+  assert.equal(multi.json.results[0].status, 'SCHEDULED');
+  const photoWrites = writes.filter(w => /\/photos$/.test(w.path)).slice(-3);
+  assert.ok(photoWrites.every(w => w.params.published === 'false' && w.params.temporary === 'true'));
+  const mf = lastWrite(/\/feed$/);
+  assert.ok(mf.params['attached_media[2]'] && !mf.params['attached_media[3]']);
+  const [mk] = await sql`select kind from scheduled_posts where id=${multi.json.results[0].id}`;
+  assert.equal(mk.kind, 'multi_image');
+
+  const vpost = await post({ pageIds: [pageId], kind: 'video', title: 'คลิป', message: 'วิดีโอ', media: [{ url: `${A}/uploads/v.mp4`, type: 'video/mp4' }], scheduled_at: inHour });
+  assert.equal(vpost.json.results[0].status, 'SCHEDULED');
+  assert.equal(lastWrite(/\/videos$/).params.file_url, `${A}/uploads/v.mp4`);
+
+  const reel = await post({ pageIds: [pageId], kind: 'reel', message: 'รีล', media: [{ url: `${A}/uploads/r.mp4`, type: 'video/mp4' }] });
+  assert.equal(reel.json.results[0].status, 'PROCESSING');
+  const ru = lastWrite(/^\/video-upload\//);
+  assert.equal(ru.auth, 'OAuth ptoken-1');
+  assert.equal(ru.file_url, `${A}/uploads/r.mp4`);
+  assert.equal(lastWrite(/\/video_reels$/).params.video_state, 'PUBLISHED');
+
+  // validation
+  assert.equal((await post({ pageIds: [pageId], kind: 'text', message: 'x', scheduled_at: new Date(Date.now() + 5 * 60e3).toISOString() })).r.status, 400);
+  assert.equal((await post({ pageIds: [pageId], kind: 'image', media: [{ url: 'https://evil.example/x.jpg', type: 'image/jpeg' }] })).r.status, 400);
+  assert.equal((await post({ pageIds: [pageId], kind: 'reel', media: media(1) })).r.status, 400);
+
+  // edit = remove old scheduled post on Meta, submit the new version
+  const tid = txt.json.results[0].id, [old] = await sql`select meta_object_id from scheduled_posts where id=${tid}`;
+  const ed = await call(`/api/scheduled/${tid}`, { method: 'PUT', body: { kind: 'text', message: 'แก้ไขแล้ว', scheduled_at: new Date(Date.now() + 7200e3).toISOString() } });
+  assert.equal(ed.json.status, 'SCHEDULED');
+  assert.ok(writes.some(w => w.method === 'DELETE' && w.path === '/' + old.meta_object_id));
+  // cancel
+  const mid = multi.json.results[0].id, [mo] = await sql`select meta_object_id from scheduled_posts where id=${mid}`;
+  assert.equal((await call(`/api/scheduled/${mid}/cancel`, { method: 'POST' })).r.status, 200);
+  assert.ok(writes.some(w => w.method === 'DELETE' && w.path === '/' + mo.meta_object_id));
+  assert.equal((await call(`/api/scheduled/${img.json.results[0].id}/cancel`, { method: 'POST' })).r.status, 409, 'published posts cannot be cancelled');
+  // status check after publish time
+  await sql`update scheduled_posts set scheduled_at=now() - interval '5 minutes' where id=${vpost.json.results[0].id}`;
+  const chk = await call('/api/scheduled/check', { method: 'POST' });
+  assert.equal(chk.json.checked, 2);
+  const st = Object.fromEntries((await sql`select id, status, permalink_url from scheduled_posts`).map(r => [r.id, r]));
+  assert.equal(st[vpost.json.results[0].id].status, 'PUBLISHED');
+  assert.match(st[vpost.json.results[0].id].permalink_url, /^https:\/\/www\.facebook\.com\/p-1\/videos\//);
+  assert.equal(st[reel.json.results[0].id].status, 'PUBLISHED');
+  assert.equal(st[mid].status, 'CANCELLED');
+  const logs = await call(`/api/scheduled/${tid}/logs`);
+  assert.deepEqual(logs.json.logs.map(l => l.action), ['CREATE', 'SUBMIT', 'UPDATE', 'SUBMIT']);
+  const bs = await call('/api/bootstrap');
+  assert.equal(bs.json.scheduled.length, 6, 'rejected requests are never stored');
+  assert.equal(bs.json.pages.find(p => p.meta_page_id === 'p-1').can_publish, true);
+
+  // 9. Revoked token → SYNC_FAILED, data kept
   revoked = true;
   const fail = await call(`/api/pages/${pageId}/sync`, { method: 'POST' });
   assert.equal(fail.json.ok, false);
@@ -177,7 +271,7 @@ test('Meta connect → select → sync → invite → revoke → disconnect', { 
   assert.equal(pf.status, 'SYNC_FAILED');
   assert.equal((await sql`select count(*)::int as n from posts where page_id=${pageId}`)[0].n, 4);
 
-  // 9. Disconnect removes tokens
+  // 10. Disconnect removes tokens
   revoked = false;
   const [conn] = await sql`select id from meta_connections`;
   await call(`/api/meta/connections/${conn.id}/disconnect`, { method: 'POST' });

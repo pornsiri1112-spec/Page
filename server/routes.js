@@ -2,8 +2,14 @@
 import bcrypt from 'bcryptjs';
 import { db, env, json, redirect, readBody, cookies, setCookie, HttpError, requireUser, getUser, signJwt, verifyJwt,
   encrypt, decrypt, sha256, randomToken, localDate, requireEnv } from './core.js';
-import { authUrl, exchangeCode, debugToken, graph, graphAll, publicToken, appsecretProof, MetaError, SCOPES } from './meta.js';
+import { authUrl, exchangeCode, debugToken, graph, graphAll, publicToken, appsecretProof, MetaError, SCOPES, PUBLISH_TASKS } from './meta.js';
 import { syncPage, runDue } from './sync.js';
+import { validatePost, submit, removeFromMeta, checkScheduled, logAction, mediaMode, maxDays, MIN_MINUTES } from './publish.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const canPublish = (scopes, tasks) => scopes.includes('pages_manage_posts') && (tasks || []).some(t => PUBLISH_TASKS.includes(t));
 
 const routes = [];
 const on = (method, path, fn) => routes.push({ method, re: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
@@ -57,9 +63,9 @@ on('GET', '/api/auth/session', async (req, res) => {
 on('GET', '/api/bootstrap', async (req, res) => {
   const user = await requireUser(req);
   const sql = db();
-  const [pages, metrics, posts, jobs, conns, cal] = await Promise.all([
+  const [pages, metrics, posts, jobs, conns, cal, sched] = await Promise.all([
     sql`select p.id, p.meta_page_id, p.name, p.page_url, p.avatar_url, p.category, p.followers_count::float8 as followers_count, p.status, p.last_synced_at, p.last_sync_error,
-          p.is_demo, p.added_at, s.source_type, s.meta_connection_id, s.has_insights, t.status as token_status, t.data_access_expires_at, t.expires_at as token_expires_at
+          p.is_demo, p.added_at, s.source_type, s.meta_connection_id, s.has_insights, s.can_publish, t.status as token_status, t.data_access_expires_at, t.expires_at as token_expires_at
         from facebook_pages p
         left join lateral (select * from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true
         left join page_tokens t on t.page_id=p.id
@@ -88,8 +94,13 @@ on('GET', '/api/bootstrap', async (req, res) => {
         from meta_connections c left join page_tokens t on t.meta_connection_id=c.id group by c.id order by c.connected_at`,
     sql`select id, page_id, title, content_type, scheduled_at, status, notes from content_calendar
         where scheduled_at > now() - interval '180 days' order by scheduled_at`,
+    sql`select sp.id, sp.group_id, sp.page_id, sp.kind, sp.message, sp.link_url, sp.title, sp.media, sp.scheduled_at, sp.status, sp.permalink_url,
+          sp.error_message, sp.created_at, sp.submitted_at, sp.published_at, u.display_name as created_by_name, u2.display_name as updated_by_name
+        from scheduled_posts sp left join users u on u.id=sp.created_by left join users u2 on u2.id=sp.updated_by
+        where coalesce(sp.scheduled_at, sp.created_at) > now() - interval '180 days' order by coalesce(sp.scheduled_at, sp.created_at)`,
   ]);
-  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal,
+  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched,
+    media: mediaMode(), schedule: { minMinutes: MIN_MINUTES, maxDays: maxDays() },
     metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL) });
 });
 
@@ -134,7 +145,7 @@ on('GET', '/api/meta/callback', async (req, res, { query }) => {
       const [hasAuth] = await sql`select 1 from page_sources where page_id=${p.id} and source_type='AUTHORIZED'`;
       if (!hasAuth) continue;
       await saveToken(p.id, conn.id, a.access_token);
-      await sql`update page_sources set meta_connection_id=${conn.id}, page_tasks=${a.tasks || []}, has_insights=${dbg.scopes.includes('read_insights')} where page_id=${p.id} and source_type='AUTHORIZED'`;
+      await sql`update page_sources set meta_connection_id=${conn.id}, page_tasks=${a.tasks || []}, has_insights=${dbg.scopes.includes('read_insights')}, can_publish=${canPublish(dbg.scopes, a.tasks)} where page_id=${p.id} and source_type='AUTHORIZED'`;
       await sql`update facebook_pages set status='CONNECTED', last_sync_error=null where id=${p.id}`;
       await sql`insert into sync_jobs (page_id, job_type, status, finished_at, message) values (${p.id}, 'RECONNECT', 'SUCCESS', now(), ${'เชื่อมต่อใหม่โดย ' + me.name})`;
     }
@@ -170,7 +181,7 @@ on('GET', '/api/meta/pending/:id', async (req, res, { params, query }) => {
   const insights = data.scopes.includes('read_insights');
   json(res, 200, { scopes: data.scopes, missingScopes: SCOPES.filter(s => !data.scopes.includes(s)), pages: data.pages.map(p => ({
     id: p.id, name: p.name, picture: p.picture, followers: p.followers, category: p.category, exists: have.has(p.id),
-    checks: { access: !!p.token, tasks: p.tasks.some(t => ['ANALYZE', 'MANAGE', 'MODERATE', 'CREATE_CONTENT'].includes(t)), insights }, tasks: p.tasks })) });
+    checks: { access: !!p.token, tasks: p.tasks.some(t => ['ANALYZE', 'MANAGE', 'MODERATE', 'CREATE_CONTENT'].includes(t)), insights, publish: canPublish(data.scopes, p.tasks) }, tasks: p.tasks })) });
 });
 on('POST', '/api/meta/select-pages', async (req, res) => {
   const body = await readBody(req);
@@ -182,9 +193,10 @@ on('POST', '/api/meta/select-pages', async (req, res) => {
     const [pg] = await sql`insert into facebook_pages (meta_page_id, name, page_url, avatar_url, category, followers_count, status, added_by)
       values (${a.id}, ${a.name}, ${a.link || null}, ${a.picture || null}, ${a.category || null}, ${a.followers}, 'CONNECTED', ${user?.id || null})
       on conflict (meta_page_id) do update set name=excluded.name, status='CONNECTED', last_sync_error=null returning id, name`;
-    await sql`insert into page_sources (page_id, source_type, meta_connection_id, page_tasks, has_insights)
-      values (${pg.id}, 'AUTHORIZED', ${row.meta_connection_id}, ${a.tasks}, ${data.scopes.includes('read_insights')})
-      on conflict (page_id, source_type) do update set meta_connection_id=excluded.meta_connection_id, page_tasks=excluded.page_tasks, has_insights=excluded.has_insights`;
+    await sql`insert into page_sources (page_id, source_type, meta_connection_id, page_tasks, has_insights, can_publish)
+      values (${pg.id}, 'AUTHORIZED', ${row.meta_connection_id}, ${a.tasks}, ${data.scopes.includes('read_insights')}, ${canPublish(data.scopes, a.tasks)})
+      on conflict (page_id, source_type) do update set meta_connection_id=excluded.meta_connection_id, page_tasks=excluded.page_tasks,
+        has_insights=excluded.has_insights, can_publish=excluded.can_publish`;
     await saveToken(pg.id, row.meta_connection_id, a.token);
     created.push(pg);
   }
@@ -279,7 +291,7 @@ on('GET', '/api/pages/:id', async (req, res, { params }) => {
   const [p] = await sql`select * from facebook_pages where id=${id}`;
   if (!p) throw new HttpError(404, 'ไม่พบเพจ');
   const [sources, metrics, jobs] = await Promise.all([
-    sql`select source_type, meta_connection_id, page_tasks, has_insights from page_sources where page_id=${id}`,
+    sql`select source_type, meta_connection_id, page_tasks, has_insights, can_publish from page_sources where page_id=${id}`,
     sql`select metric_date, metric_name, metric_value, availability_status, last_synced_at from page_metrics where page_id=${id} order by metric_date`,
     sql`select * from sync_jobs where page_id=${id} order by started_at desc limit 20`]);
   json(res, 200, { page: p, sources, metrics, jobs });
@@ -392,6 +404,95 @@ on('DELETE', '/api/calendar/:id', async (req, res, { params }) => {
   await requireUser(req);
   await db()`delete from content_calendar where id=${uuid(params.id)}`;
   json(res, 200, { ok: true });
+});
+
+/* ===================== Scheduled publishing ===================== */
+const EDITABLE = ['PENDING', 'SCHEDULED', 'FAILED'];
+const loadSp = async id => { const [r] = await db()`select * from scheduled_posts where id=${uuid(id)}`; if (!r) throw new HttpError(404, 'ไม่พบโพสต์ตั้งเวลา'); return r; };
+const spCols = ['kind', 'message', 'link_url', 'title', 'media', 'scheduled_at'];
+on('GET', '/api/scheduled', async (req, res, { query }) => {
+  await requireUser(req);
+  json(res, 200, { items: await db()`select sp.*, p.name as page_name, u.display_name as created_by_name from scheduled_posts sp
+    join facebook_pages p on p.id=sp.page_id left join users u on u.id=sp.created_by
+    where true ${query.page ? db()`and sp.page_id=${uuid(query.page)}` : db()``} ${query.status ? db()`and sp.status=${query.status}` : db()``}
+    order by coalesce(sp.scheduled_at, sp.created_at) desc limit 200` });
+});
+on('POST', '/api/scheduled', async (req, res) => {
+  const user = await requireUser(req), body = await readBody(req), v = validatePost(body);
+  const pageIds = [...new Set(body.pageIds || [])].map(uuid);
+  if (!pageIds.length) throw new HttpError(400, 'กรุณาเลือกอย่างน้อย 1 เพจ');
+  if (pageIds.length > 20) throw new HttpError(400, 'เลือกได้ครั้งละไม่เกิน 20 เพจ');
+  const sql = db(), group = crypto.randomUUID(), results = [];
+  const pages = await sql`select id, name from facebook_pages where id = any(${pageIds})`;
+  for (const pid of pageIds) {
+    const pg = pages.find(p => p.id === pid);
+    if (!pg) { results.push({ page_id: pid, ok: false, message: 'ไม่พบเพจ' }); continue; }
+    const [sp] = await sql`insert into scheduled_posts ${sql({ ...v, media: sql.json(v.media), group_id: group, page_id: pid, created_by: user.id, updated_by: user.id })} returning *`;
+    await logAction(sp.id, user.id, 'CREATE', v.scheduled_at ? `ตั้งเวลา ${v.scheduled_at.toISOString()}` : 'โพสต์ทันที');
+    results.push({ id: sp.id, page_id: pid, name: pg.name, ...(await submit(sp, user.id)) });
+  }
+  json(res, 200, { group_id: group, results });
+});
+on('PUT', '/api/scheduled/:id', async (req, res, { params }) => {
+  const user = await requireUser(req), sp = await loadSp(params.id);
+  if (!EDITABLE.includes(sp.status)) throw new HttpError(409, 'โพสต์นี้เผยแพร่ ยกเลิก หรือกำลังประมวลผลแล้ว แก้ไขไม่ได้', 'NOT_EDITABLE');
+  const v = validatePost(await readBody(req));
+  await removeFromMeta(sp);   // Meta cannot change media of a scheduled post: remove it, then submit the new version
+  const [upd] = await db()`update scheduled_posts set ${db()({ ...v, media: db().json(v.media) }, ...spCols)}, status='PENDING', meta_object_id=null, meta_post_id=null,
+    error_code=null, error_message=null, updated_by=${user.id}, updated_at=now() where id=${sp.id} returning *`;
+  await logAction(sp.id, user.id, 'UPDATE', v.scheduled_at ? `แก้ไข เวลาใหม่ ${v.scheduled_at.toISOString()}` : 'แก้ไข และโพสต์ทันที');
+  json(res, 200, { id: sp.id, ...(await submit(upd, user.id)) });
+});
+on('POST', '/api/scheduled/:id/cancel', async (req, res, { params }) => {
+  const user = await requireUser(req), sp = await loadSp(params.id);
+  if (!EDITABLE.includes(sp.status)) throw new HttpError(409, sp.status === 'PUBLISHED' ? 'โพสต์เผยแพร่ไปแล้ว ลบได้จากหน้าเพจบน Facebook' : 'ยกเลิกโพสต์นี้ไม่ได้', 'NOT_CANCELLABLE');
+  try { await removeFromMeta(sp); }
+  catch (e) { throw new HttpError(502, 'ลบโพสต์ออกจาก Meta ไม่สำเร็จ: ' + e.message, 'META_ERROR'); }
+  await db()`update scheduled_posts set status='CANCELLED', updated_by=${user.id}, updated_at=now() where id=${sp.id}`;
+  await logAction(sp.id, user.id, 'CANCEL', 'ยกเลิกโพสต์');
+  json(res, 200, { ok: true });
+});
+on('POST', '/api/scheduled/:id/retry', async (req, res, { params }) => {
+  const user = await requireUser(req), sp = await loadSp(params.id);
+  if (sp.status !== 'FAILED') throw new HttpError(409, 'ลองใหม่ได้เฉพาะโพสต์ที่ล้มเหลว');
+  await logAction(sp.id, user.id, 'RETRY', 'ส่งใหม่อีกครั้ง');
+  json(res, 200, { id: sp.id, ...(await submit(sp, user.id)) });
+});
+on('POST', '/api/scheduled/check', async (req, res) => { await requireUser(req); json(res, 200, await checkScheduled()); });
+on('GET', '/api/scheduled/:id/logs', async (req, res, { params }) => {
+  await requireUser(req);
+  json(res, 200, { logs: await db()`select l.action, l.detail, l.created_at, u.display_name as user_name from scheduled_post_logs l
+    left join users u on u.id=l.user_id where scheduled_post_id=${uuid(params.id)} order by l.created_at` });
+});
+
+/* ===================== Media upload (images/videos for posts) ===================== */
+const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm'];
+// Vercel Blob: the browser uploads straight to Blob storage with a short-lived token from here.
+on('POST', '/api/media/blob-token', async (req, res) => {
+  if (mediaMode() !== 'blob') throw new HttpError(400, 'ยังไม่ได้เปิด Vercel Blob (BLOB_READ_WRITE_TOKEN)', 'CONFIG_MISSING');
+  const { handleUpload } = await import('@vercel/blob/client');
+  const body = await readBody(req);
+  const result = await handleUpload({ request: req, body,
+    onBeforeGenerateToken: async () => { await requireUser(req); return { allowedContentTypes: MEDIA_TYPES, maximumSizeInBytes: 1024 * 1024 * 1024, addRandomSuffix: true }; },
+    onUploadCompleted: async () => {} });
+  json(res, 200, result);
+});
+// Local development only: files are saved to ./uploads and served by scripts/dev-server.mjs.
+on('POST', '/api/media/upload', async (req, res, { query }) => {
+  if (mediaMode() !== 'local') throw new HttpError(404, 'ไม่พบ API นี้');
+  await requireUser(req);
+  const type = String(req.headers['content-type'] || '').split(';')[0];
+  if (!MEDIA_TYPES.includes(type)) throw new HttpError(400, 'รองรับเฉพาะไฟล์ JPG, PNG, GIF, WEBP, MP4, MOV, WEBM');
+  const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm' }[type];
+  const name = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`, dir = path.resolve('uploads');
+  fs.mkdirSync(dir, { recursive: true });
+  let size = 0;
+  await new Promise((ok, fail) => {
+    const out = fs.createWriteStream(path.join(dir, name));
+    req.on('data', c => { size += c.length; if (size > 500 * 1024 * 1024) { req.destroy(); out.destroy(); fail(new HttpError(413, 'ไฟล์ใหญ่เกิน 500MB')); } });
+    req.pipe(out).on('finish', ok).on('error', fail);
+  });
+  json(res, 200, { url: `${env.APP_URL}/uploads/${name}`, size, type, name: String(query.name || name).slice(0, 200) });
 });
 
 /* ===================== Sync ===================== */

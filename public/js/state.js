@@ -7,7 +7,7 @@ export const S = {
   dashMetric: 'views', dashPage: 'all', pmTab: 'all', vMode: 'grid', anTab: 'overview', anSel: null, anMetric: 'engagement', anChart: 'bar',
   calView: 'month', calCur: new Date(), calPage: 'all', pdTab: 'overview', wiz: { step: 1 }, loginErr: '', loginBusy: false, loadErr: null,
 };
-export const D = { user: null, pages: [], posts: [], conns: [], cal: [], demo: false, metaConfigured: false, today: new Date() };
+export const D = { user: null, pages: [], posts: [], conns: [], cal: [], sched: [], demo: false, metaConfigured: false, media: 'none', schedule: { minMinutes: 10, maxDays: 29 }, today: new Date() };
 
 export const dOf = i => { const d = new Date(D.today); d.setDate(d.getDate() - (TODAY_I - i)); return d; };
 const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TODAY_I - Math.round((D.today - x) / 864e5); };
@@ -15,7 +15,7 @@ const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TO
 export function ingest(b) {
   const [y, m, d] = b.today.split('-').map(Number);
   D.today = new Date(y, m - 1, d);
-  D.user = b.user; D.demo = b.demo; D.metaConfigured = b.metaConfigured;
+  D.user = b.user; D.demo = b.demo; D.metaConfigured = b.metaConfigured; D.media = b.media || 'none'; D.schedule = b.schedule || D.schedule;
   const byId = new Map();
   D.pages = b.pages.map((r, k) => {
     const src = r.source_type || 'PUBLIC';
@@ -25,7 +25,7 @@ export function ingest(b) {
       id: r.id, name: r.name, ext: r.meta_page_id, src, status, conn: r.meta_connection_id, fol: r.followers_count, color: COLORS[k % COLORS.length],
       init: (r.name || '?').replace(/^(เพจ|by )/, '').trim().charAt(0) || '?', avatar: r.avatar_url, url: r.page_url, category: r.category,
       added: new Date(r.added_at), lastSync: r.last_synced_at ? new Date(r.last_synced_at) : null, error: r.last_sync_error, demo: r.is_demo,
-      permMissing: src === 'AUTHORIZED' && !r.has_insights, tokenStatus: r.token_status, tokenExp: r.data_access_expires_at ? new Date(r.data_access_expires_at) : null,
+      permMissing: src === 'AUTHORIZED' && !r.has_insights, canPublish: src === 'AUTHORIZED' && !!r.can_publish && r.status !== 'DISCONNECTED', tokenStatus: r.token_status, tokenExp: r.data_access_expires_at ? new Date(r.data_access_expires_at) : null,
       syncing: false, daily: Array.from({ length: DAYS }, () => ({ v: null, e: 0, n: 0 })), fols: Array(DAYS).fill(null), logs: [], failCut: DAYS,
     };
     if (status === 'SYNC_FAILED' && p.lastSync) p.failCut = Math.min(DAYS, dayIdx(p.lastSync) + 1);
@@ -61,6 +61,13 @@ export function ingest(b) {
     tokenExp: c.data_access_expires_at ? new Date(c.data_access_expires_at) : null, verified: c.last_verified_at ? new Date(c.last_verified_at) : null,
   }));
   D.cal = b.calendar.map(e => ({ id: e.id, page: e.page_id, title: e.title, type: e.content_type, date: new Date(e.scheduled_at), status: e.status, note: e.notes || '' }));
+  D.sched = (b.scheduled || []).filter(x => byId.has(x.page_id)).map(x => ({
+    id: x.id, group: x.group_id, page: x.page_id, kind: x.kind, message: x.message || '', link: x.link_url || '', title: x.title || '', media: x.media || [],
+    at: x.scheduled_at ? new Date(x.scheduled_at) : null, status: x.status, permalink: x.permalink_url, error: x.error_message,
+    created: new Date(x.created_at), submitted: x.submitted_at ? new Date(x.submitted_at) : null, published: x.published_at ? new Date(x.published_at) : null,
+    by: x.created_by_name, editedBy: x.updated_by_name,
+  }));
+  D.sched.forEach(x => { x.date = x.at || x.published || x.created; });
   if (!S.anSel) S.anSel = new Set(D.pages.map(p => p.id));
   else S.anSel = new Set([...S.anSel].filter(id => byId.has(id)));
 }

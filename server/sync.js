@@ -2,6 +2,7 @@
 // Each call handles one page and stays well inside a serverless time limit.
 import { db, decrypt, env, localDate } from './core.js';
 import { graph, graphAll, graphBatch, debugToken, firstWorkingMetric, publicToken, MetaError } from './meta.js';
+import { checkScheduled } from './publish.js';
 
 const DEF = {
   views: 'จำนวนครั้งที่เนื้อหาถูกแสดง/เล่น (Meta views/impressions) เฉพาะเพจ Authorized',
@@ -247,11 +248,12 @@ export async function syncPage(pageId, { jobType, userId } = {}) {
 /** Sync pages that are due, oldest first, until the time budget runs out. */
 export async function runDue(budgetMs = 45000) {
   const t0 = Date.now(), done = [];
+  const scheduled = await checkScheduled().catch(e => ({ error: e.message })); // record published/failed scheduled posts first
   const pages = await db()`select id, name from facebook_pages where status <> 'DISCONNECTED' and not is_demo
     and (last_synced_at is null or last_synced_at < now() - interval '50 minutes') order by last_synced_at nulls first`;
   for (const p of pages) {
     if (Date.now() - t0 > budgetMs) break;
     done.push({ page: p.name, ...(await syncPage(p.id)) });
   }
-  return { synced: done, remaining: pages.length - done.length };
+  return { scheduled, synced: done, remaining: pages.length - done.length };
 }

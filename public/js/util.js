@@ -20,6 +20,8 @@ export const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMon
 
 export const TYPE = { video: 'วิดีโอ', reel: 'Reels', image: 'รูปภาพ', link: 'ลิงก์', text: 'ข้อความ' };
 export const isVid = x => x.type === 'video' || x.type === 'reel';
+export const KIND = { text: 'ข้อความ', image: 'รูปภาพ', multi_image: 'หลายรูป', video: 'วิดีโอ', reel: 'Reels' };
+export const toLocalInput = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 export const COLORS = ['#6C4DFF', '#3B82F6', '#EC4899', '#F59E0B', '#14B8A6', '#8B5CF6', '#22C55E', '#EF4444', '#0EA5E9', '#A855F7', '#F97316', '#64748B'];
 
 export const AV = {
@@ -35,6 +37,7 @@ export const ST = {
   PUBLISHED: ['เผยแพร่แล้ว', 'b-ok'], SCHEDULED: ['ตั้งเวลาแล้ว', 'b-info'], DRAFT: ['แบบร่าง', 'b-mute'], MISSED: ['พลาดกำหนด', 'b-bad'],
   VALID: ['ใช้งานได้', 'b-ok'], EXPIRING: ['ใกล้หมดอายุ', 'b-warn'], REVOKED: ['ถูกเพิกถอน', 'b-bad'],
   SUCCESS: ['สำเร็จ', 'b-ok'], FAILED: ['ล้มเหลว', 'b-bad'], WARNING: ['คำเตือน', 'b-warn'], RUNNING: ['กำลังทำงาน', 'b-pri'], QUEUED: ['รอคิว', 'b-mute'],
+  PENDING: ['กำลังส่ง', 'b-mute'], PROCESSING: ['Meta กำลังประมวลผล', 'b-pri'], CANCELLED: ['ยกเลิกแล้ว', 'b-mute'],
 };
 export const DEF = {
   views: 'จำนวนครั้งที่เนื้อหาถูกแสดง/เล่น (Meta views) เฉพาะเพจที่เชื่อมแบบ Authorized และมีสิทธิ์ Insights',

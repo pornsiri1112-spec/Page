@@ -1,5 +1,6 @@
 // App shell: data loading, rendering, routing and every button action.
-import { esc, isVid, downloadCsv, hm } from './util.js';
+import { esc, isVid, downloadCsv, hm, toLocalInput } from './util.js';
+import { publishable, defaultAt, EDITABLE } from './publishing.js';
 import { api, ApiError } from './api.js';
 import { S, D, ingest, pg, connOf, viewsAv, agg, growth } from './state.js';
 import { tst, sortRows, toast, ErrorState } from './components.js';
@@ -93,10 +94,107 @@ async function syncOne(p, { silent } = {}) {
   if (!silent) toast(r.ok ? `ซิงก์ ${p.name} สำเร็จ${r.items ? ` (${r.items} โพสต์)` : ''}` : `ซิงก์ ${p.name} ไม่สำเร็จ: ${r.message}`, r.ok ? 'success' : 'error');
   return r;
 }
-const toLocalInput = d => ({ d: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, tm: hm(d) });
+const calInput = d => ({ d: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, tm: hm(d) });
 async function copyText(text, inputId) {
   try { await navigator.clipboard.writeText(text); toast('คัดลอกแล้ว', 'success'); }
   catch { const el = document.getElementById(inputId); el?.select(); toast('เลือกข้อความแล้ว กด Ctrl/Cmd+C เพื่อคัดลอก'); }
+}
+
+/* ---------- composer: uploads ---------- */
+const MEDIA_OK = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm'];
+const BLOB_CLIENT = 'https://esm.sh/@vercel/blob@2.8.2/client?bundle';
+async function uploadFile(file, onProgress) {
+  const safe = file.name.replace(/[^\w.\-]+/g, '_').slice(-80) || 'file';
+  if (D.media === 'blob') {
+    const { upload } = await import(BLOB_CLIENT);
+    const r = await upload(`posts/${safe}`, file, { access: 'public', handleUploadUrl: '/api/media/blob-token', multipart: file.size > 50 * 1024 * 1024, onUploadProgress: p => onProgress(p.percentage) });
+    return r.url;
+  }
+  if (D.media === 'local') {
+    return new Promise((ok, fail) => {
+      const x = new XMLHttpRequest();
+      x.open('POST', `/api/media/upload?name=${encodeURIComponent(safe)}`);
+      x.setRequestHeader('Content-Type', file.type);
+      x.upload.onprogress = e => e.lengthComputable && onProgress((e.loaded / e.total) * 100);
+      x.onload = () => { try { const j = JSON.parse(x.responseText); x.status < 300 ? ok(j.url) : fail(new Error(j.error?.message || 'อัปโหลดไม่สำเร็จ')); } catch { fail(new Error('อัปโหลดไม่สำเร็จ')); } };
+      x.onerror = () => fail(new Error('อัปโหลดไม่สำเร็จ ตรวจสอบอินเทอร์เน็ต'));
+      x.send(file);
+    });
+  }
+  throw new Error('ยังไม่ได้เปิดที่เก็บไฟล์ (Vercel Blob)');
+}
+function setProgress(item) {
+  const el = document.querySelector(`#mi-${item.key} .bar`), cap = document.querySelector(`#mi-${item.key} .prog + .cap`);
+  if (el) el.style.width = item.progress + '%';
+  if (cap) cap.textContent = `กำลังอัปโหลด ${Math.round(item.progress)}%`;
+}
+function addFiles(files) {
+  const m = S.modal;
+  if (!m || m.kind !== 'compose') return;
+  for (const f of files) {
+    if (m.type === 'image' && m.media.length >= 10) { toast('ใส่รูปได้สูงสุด 10 รูป', 'error'); break; }
+    if (m.type !== 'image') m.media = [];
+    const img = f.type.startsWith('image/'), vid = f.type.startsWith('video/');
+    let err = !MEDIA_OK.includes(f.type) ? 'ไม่รองรับไฟล์ประเภทนี้' : m.type === 'image' && !img ? 'ต้องเป็นไฟล์รูปภาพ' : m.type !== 'image' && !vid ? 'ต้องเป็นไฟล์วิดีโอ'
+      : img && f.size > 10 * 1024 * 1024 ? 'รูปต้องไม่เกิน 10MB' : vid && f.size > 1024 ** 3 ? 'วิดีโอต้องไม่เกิน 1GB' : null;
+    const item = { key: Math.random().toString(36).slice(2, 9), name: f.name, type: f.type, size: f.size, preview: img ? URL.createObjectURL(f) : null, progress: 0, err, uploading: !err };
+    m.media.push(item);
+    if (vid && !err) {
+      const v = document.createElement('video'); v.preload = 'metadata'; v.src = URL.createObjectURL(f);
+      v.onloadedmetadata = () => { item.duration = v.duration; if (m.type === 'reel' && (v.duration < 3 || v.duration > 90)) item.warn = 'Reels ต้องยาว 3–90 วินาที Meta อาจไม่รับไฟล์นี้'; if (S.modal === m) render(); URL.revokeObjectURL(v.src); };
+    }
+    if (!err) uploadFile(f, p => { item.progress = p; setProgress(item); })
+      .then(url => { item.url = url; }).catch(e => { item.err = e.message; })
+      .finally(() => { item.uploading = false; if (S.modal === m) render(); });
+  }
+  render();
+}
+function openComposer(pageId, sp) {
+  const pages = publishable();
+  if (!pages.length) { S.modal = { kind: 'info', title: 'ยังไม่มีเพจที่โพสต์ได้', desc: 'เชื่อมต่อเพจแบบ Authorized ผ่าน Facebook และอนุญาตสิทธิ์โพสต์ก่อน (หน้า การเชื่อมต่อ Facebook)' }; render(); return; }
+  if (sp) {
+    const later = sp.at && sp.at - Date.now() > 11 * 60e3;
+    S.modal = { kind: 'compose', editId: sp.id, pages: new Set([sp.page]), type: sp.kind === 'multi_image' ? 'image' : sp.kind, message: sp.message, link: sp.link, title: sp.title,
+      media: sp.media.map(x => ({ ...x, key: Math.random().toString(36).slice(2, 9), progress: 100 })), when: 'later', at: later ? toLocalInput(sp.at) : defaultAt() };
+  } else {
+    const pre = pageId && pg(pageId)?.canPublish ? [pageId] : S.route.startsWith('page-') && pg(S.route.slice(5))?.canPublish ? [S.route.slice(5)] : [];
+    S.modal = { kind: 'compose', pages: new Set(pre), type: 'text', message: '', link: '', title: '', media: [], when: 'later', at: defaultAt() };
+  }
+  render();
+  setTimeout(() => document.getElementById('cmp-msg')?.focus(), 0);
+}
+async function submitComposer() {
+  const m = S.modal;
+  m.err = '';
+  const media = m.media.filter(x => !x.err);
+  if (!m.pages.size) m.err = 'กรุณาเลือกเพจอย่างน้อย 1 เพจ';
+  else if (m.media.some(x => x.uploading)) m.err = 'รออัปโหลดไฟล์ให้เสร็จก่อน';
+  else if (m.media.some(x => x.err)) m.err = 'มีไฟล์ที่อัปโหลดไม่สำเร็จ ลบไฟล์นั้นออกก่อน';
+  else if (m.type === 'text' && !m.message.trim() && !m.link.trim()) m.err = 'กรุณาใส่ข้อความหรือลิงก์';
+  else if (m.type !== 'text' && !media.length) m.err = m.type === 'image' ? 'กรุณาเลือกรูปภาพอย่างน้อย 1 รูป' : 'กรุณาเลือกไฟล์วิดีโอ';
+  let at = null;
+  if (!m.err && m.when === 'later') {
+    at = new Date(m.at);
+    if (!m.at || isNaN(at)) m.err = 'กรุณาเลือกวันเวลา';
+    else if (at - Date.now() < D.schedule.minMinutes * 60e3) m.err = `ต้องตั้งเวลาล่วงหน้าอย่างน้อย ${D.schedule.minMinutes} นาที`;
+    else if (at - Date.now() > D.schedule.maxDays * 864e5) m.err = `ตั้งเวลาล่วงหน้าได้ไม่เกิน ${D.schedule.maxDays} วัน`;
+  }
+  if (m.err) { render(); return; }
+  const body = { kind: m.type, message: m.message, link_url: m.type === 'text' ? m.link : '', title: m.type === 'video' ? m.title : '', media: media.map(({ url, type, name, size }) => ({ url, type, name, size })), scheduled_at: at ? at.toISOString() : null };
+  m.busy = true; render();
+  try {
+    if (m.editId) {
+      const r = await api(`/api/scheduled/${m.editId}`, { method: 'PUT', body });
+      m.results = [{ page_id: [...m.pages][0], ...r }];
+    } else {
+      const r = await api('/api/scheduled', { method: 'POST', body: { ...body, pageIds: [...m.pages] } });
+      m.results = r.results;
+    }
+    const ok = m.results.filter(r => r.ok).length;
+    toast(ok === m.results.length ? (m.when === 'later' ? 'ตั้งเวลาโพสต์แล้ว' : 'โพสต์แล้ว') : `สำเร็จ ${ok}/${m.results.length} เพจ`, ok === m.results.length ? 'success' : 'error');
+    load({ quiet: true });
+  } catch (e) { m.err = e.message; }
+  m.busy = false; render();
 }
 
 /* ---------- actions ---------- */
@@ -219,15 +317,40 @@ const A = {
     });
   },
   /* calendar */
+  compose: a => { S.pop = null; openComposer(a); },
+  cmpPage: a => { const s = S.modal.pages; s.has(a) ? s.delete(a) : s.add(a); render(); },
+  cmpAllPages: () => { const ok = publishable().filter(p => p.canPublish), s = S.modal.pages; if (ok.every(p => s.has(p.id))) s.clear(); else ok.forEach(p => s.add(p.id)); render(); },
+  cmpType: a => { const m = S.modal; if (m.type !== a) { const keep = (a === 'image') === (m.type === 'image') && a !== 'text' && m.type !== 'text'; if (!keep) m.media = []; m.type = a; m.err = ''; } render(); },
+  cmpWhen: a => { S.modal.when = a; render(); },
+  cmpRemove: a => { const m = S.modal; m.media = m.media.filter(x => x.key !== a); render(); },
+  cmpSubmit: () => submitComposer(),
+  schedOpen: a => { S.pop = null; S.modal = { kind: 'sched', id: a }; render(); },
+  schedLogs: async a => { const m = S.modal; m.logsLoading = true; render(); try { m.logs = (await api(`/api/scheduled/${a}/logs`)).logs; } catch (e) { toast(e.message, 'error'); } m.logsLoading = false; render(); },
+  schedEdit: a => openComposer(null, D.sched.find(x => x.id === a)),
+  schedCancel: a => {
+    const x = D.sched.find(s => s.id === a);
+    confirmDialog('ยกเลิกโพสต์นี้?', x.status === 'SCHEDULED' ? 'โพสต์จะถูกลบออกจากคิวของ Meta และจะไม่ถูกเผยแพร่' : 'โพสต์นี้จะถูกยกเลิก', 'ยกเลิกโพสต์', async () => {
+      await api(`/api/scheduled/${a}/cancel`, { method: 'POST' });
+      toast('ยกเลิกโพสต์แล้ว', 'success');
+      await load({ quiet: true });
+    });
+  },
+  schedRetry: async a => {
+    const m = S.modal; m.busy = true;
+    try { const r = await api(`/api/scheduled/${a}/retry`, { method: 'POST' }); toast(r.ok ? 'ส่งใหม่สำเร็จ' : r.message, r.ok ? 'success' : 'error'); }
+    catch (e) { toast(e.message, 'error'); }
+    await load({ quiet: true });
+  },
+  schedCheck: async () => { try { const r = await api('/api/scheduled/check', { method: 'POST' }); toast(`ตรวจสอบสถานะแล้ว ${r.checked} โพสต์`, 'success'); } catch (e) { toast(e.message, 'error'); } await load({ quiet: true }); },
   calView: a => { S.calView = a; render(); },
   calMove: a => { const c = new Date(S.calCur); if (S.calView === 'week') c.setDate(c.getDate() + 7 * a); else c.setMonth(c.getMonth() + +a, 1); S.calCur = c; render(); },
   calToday: () => { S.calCur = new Date(); render(); },
   calDay: a => { S.modal = { kind: 'day', d: +a }; render(); },
-  calEdit: a => { const e = D.cal.find(x => x.id === a); S.modal = { kind: 'cal', isNew: false, id: a, ev: { ...e, ...toLocalInput(e.date) } }; render(); },
+  calEdit: a => { const e = D.cal.find(x => x.id === a); S.modal = { kind: 'cal', isNew: false, id: a, ev: { ...e, ...calInput(e.date) } }; render(); },
   calAdd: () => {
     if (!D.pages.length) return;
     const d = new Date(S.calCur); if (d < new Date()) d.setTime(Date.now()); d.setHours(18, 0, 0, 0);
-    S.modal = { kind: 'cal', isNew: true, ev: { page: S.calPage !== 'all' ? S.calPage : D.pages[0].id, title: '', type: 'reel', status: 'DRAFT', note: '', ...toLocalInput(d) } };
+    S.modal = { kind: 'cal', isNew: true, ev: { page: S.calPage !== 'all' ? S.calPage : D.pages[0].id, title: '', type: 'reel', status: 'DRAFT', note: '', ...calInput(d) } };
     render(); setTimeout(() => document.getElementById('ce-title')?.focus(), 0);
   },
   calSave: async () => {
@@ -272,8 +395,20 @@ document.addEventListener('input', e => {
   else if (el.dataset.m && S.modal) {
     const m = S.modal;
     if (m.kind === 'cal') m.ev[el.dataset.m] = el.value;
+    else if (m.kind === 'compose') {
+      m[el.dataset.m] = el.value;
+      if (el.dataset.m === 'message') {
+        const pv = document.getElementById('cmp-prev-msg'), c = document.getElementById('cmp-count');
+        if (pv) pv.textContent = el.value;
+        if (c) c.textContent = el.value.length.toLocaleString('th-TH') + ' ตัวอักษร';
+      }
+    }
     else { m[el.dataset.m] = el.value; if (el.dataset.m === 'input' && (m.preview || m.manual || m.err)) { m.preview = null; m.manual = false; m.err = ''; render(); } }
   }
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'cmp-file') { addFiles([...e.target.files]); e.target.value = ''; }
+  else if (S.modal?.kind === 'compose' && e.target.dataset.m && ['at', 'link'].includes(e.target.dataset.m)) render();
 });
 document.addEventListener('submit', async e => {
   if (e.target.id !== 'loginForm') return;

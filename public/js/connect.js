@@ -11,7 +11,7 @@ const show = html => { box.innerHTML = head + html; };
 const fail = msg => show(`<div class="banner bad">${I('alert')}<span>${esc(msg)}</span></div>${invite ? `<a class="btn" style="margin-top:16px;text-decoration:none" href="/api/meta/connect?invite=${encodeURIComponent(invite)}">ลองเชื่อมต่ออีกครั้ง</a>` : ''}`);
 
 function renderPick() {
-  show(`<h1 style="font-size:22px;margin:0 0 4px">เลือกเพจที่จะเชื่อม</h1><p class="cap" style="margin:0 0 8px">ระบบจะอ่านข้อมูลโพสต์และยอดวิวของเพจที่เลือกเท่านั้น ไม่โพสต์หรือแก้ไขอะไรในเพจ</p>
+  show(`<h1 style="font-size:22px;margin:0 0 4px">เลือกเพจที่จะเชื่อม</h1><p class="cap" style="margin:0 0 8px">ระบบจะอ่านข้อมูลโพสต์และยอดวิวของเพจที่เลือก และทีมจะใช้ตั้งเวลาโพสต์ลงเพจได้ ไม่แก้ไขหรือลบโพสต์เดิมของคุณ</p>
   ${state.missing.length ? `<div class="banner warn">${I('alert')}<span>ไม่ได้รับสิทธิ์: ${esc(state.missing.join(', '))} ข้อมูลบางส่วน (เช่น ยอดวิว) อาจดูไม่ได้</span></div>` : ''}
   ${state.list.map(p => `<button class="pick" data-id="${esc(p.id)}" aria-pressed="${state.sel.has(p.id)}" ${p.exists ? 'disabled' : ''}><span class="cb">${state.sel.has(p.id) ? I('check', 14) : ''}</span><span><b style="font-weight:500">${esc(p.name)}</b><br><span class="cap">Page ID ${esc(p.id)}${p.followers != null ? ' · ' + kf(p.followers) + ' ผู้ติดตาม' : ''}</span></span><span class="sp"></span>${p.exists ? '<span class="badge b-mute">มีในระบบแล้ว</span>' : ''}</button>`).join('') || '<p>บัญชีนี้ไม่มีเพจที่เป็นแอดมิน</p>'}
   <button class="btn" id="save" style="width:100%;margin-top:16px;height:46px" ${state.sel.size && !state.busy ? '' : 'disabled'}>${state.busy ? '<span class="spin"></span> กำลังบันทึก' : `เชื่อมต่อ ${state.sel.size} เพจ`}</button>`);
@@ -43,7 +43,7 @@ box.addEventListener('click', async e => {
     const r = await api(`/api/meta/invite-check?i=${encodeURIComponent(invite)}`);
     show(`<h1 style="font-size:22px;margin:0 0 6px">เชื่อมต่อเพจของคุณ</h1>
     <p style="margin:0 0 12px">ทีมขอให้คุณเชื่อมต่อเพจ Facebook ที่คุณเป็นแอดมิน เพื่อให้ระบบดึงยอดวิวและข้อมูลโพสต์มาแสดงบนแดชบอร์ดของทีม</p>
-    <div class="secn">${I('shield', 18)}<span>ระบบขอสิทธิ์<b>อ่านอย่างเดียว</b> ไม่โพสต์ ไม่แก้ไข และไม่เห็นรหัสผ่านของคุณ · ยกเลิกได้ทุกเมื่อในการตั้งค่า Facebook</span></div>
+    <div class="secn">${I('shield', 18)}<span>ระบบขอสิทธิ์<b>อ่านข้อมูลเพจ</b> และ<b>สร้าง/ตั้งเวลาโพสต์</b>ในนามเพจ (เพื่อให้ทีมตั้งเวลาโพสต์ได้) ไม่เห็นรหัสผ่านของคุณ · ยกเลิกได้ทุกเมื่อในการตั้งค่า Facebook</span></div>
     <a class="btn" style="width:100%;margin-top:18px;height:46px;text-decoration:none" href="/api/meta/connect?invite=${encodeURIComponent(invite)}">${I('link', 16)}เชื่อมต่อด้วย Facebook</a>
     <p class="cap" style="margin:12px 0 0">ลิงก์นี้ใช้ได้ถึง ${new Date(r.expires_at).toLocaleString('th-TH')}</p>`);
   } catch (err) { fail(err.message); }

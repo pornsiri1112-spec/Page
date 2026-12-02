@@ -2,6 +2,7 @@
 // before Meta is connected. The dashboard shows a "Mock" badge while any demo page exists.
 //   npm run seed:demo           add demo data
 //   npm run seed:demo:remove    delete all demo data (real data is untouched)
+import crypto from 'node:crypto';
 import { db, encrypt, env } from '../server/core.js';
 
 const sql = db();
@@ -41,7 +42,7 @@ for (const [name, src, status, conn, fol, base, vid, topics] of PAGES) {
       ${status === 'SYNC_FAILED' ? 'OAuthException #190: Page access token ถูกเพิกถอน' : null}, ${new Date(Date.now() - ri(20, 200) * 864e5)}, 'https://www.facebook.com/')
     returning id`;
   const connId = conn == null ? null : conns[conn].id;
-  await sql`insert into page_sources (page_id, source_type, meta_connection_id, has_insights) values (${p.id}, ${src}, ${connId}, ${src === 'AUTHORIZED'})`;
+  await sql`insert into page_sources (page_id, source_type, meta_connection_id, has_insights, can_publish) values (${p.id}, ${src}, ${connId}, ${src === 'AUTHORIZED'}, ${src === 'AUTHORIZED' && status !== 'SYNC_FAILED'})`;
   if (connId && env.TOKEN_ENC_KEY) await sql`insert into page_tokens (page_id, meta_connection_id, token_ciphertext, status, data_access_expires_at, last_checked_at)
     values (${p.id}, ${connId}, ${encrypt('DEMO-NOT-A-REAL-TOKEN')}, ${status === 'TOKEN_EXPIRING' ? 'EXPIRING' : status === 'SYNC_FAILED' ? 'REVOKED' : 'VALID'},
       ${status === 'TOKEN_EXPIRING' ? new Date(Date.now() + 5 * 864e5) : new Date(Date.now() + 80 * 864e5)}, now())`;
@@ -116,5 +117,19 @@ for (let d = -30; d <= 45; d++) {
   }
 }
 await sql`insert into content_calendar ${sql(cal)}`;
-console.log(`เพิ่มข้อมูลตัวอย่าง: ${PAGES.length} เพจ, ${nPosts} โพสต์, ${cal.length} รายการปฏิทิน`);
+const pubPages = await sql`select p.id from facebook_pages p join page_sources s on s.page_id=p.id where p.is_demo and s.can_publish`;
+const sp = [];
+const spec = [[-3, 'PUBLISHED', 'reel', 'Reels: เมนูใหม่ประจำสัปดาห์'], [-1, 'PUBLISHED', 'image', 'โปรโมชันวันศุกร์'], [-1, 'FAILED', 'video', 'คลิปรีวิวสินค้า'],
+  [0.2, 'SCHEDULED', 'text', 'แจ้งเวลาเปิดร้านวันหยุด'], [1, 'SCHEDULED', 'multi_image', 'รวมภาพบรรยากาศงาน'], [2, 'SCHEDULED', 'reel', 'Reels: เบื้องหลังการถ่ายทำ'],
+  [4, 'SCHEDULED', 'video', 'คลิปสอนทำอาหาร ตอนที่ 5'], [6, 'SCHEDULED', 'image', 'ภาพสินค้าใหม่']];
+const [anyUser] = await sql`select id from users order by created_at limit 1`;
+spec.forEach(([d, status, kind, message], i) => {
+  const at = new Date(Date.now() + d * 864e5); at.setMinutes(0, 0, 0); at.setHours(d < 1 && d > 0 ? at.getHours() + 3 : pick([9, 12, 18, 20]));
+  sp.push({ group_id: crypto.randomUUID(), page_id: pubPages[i % pubPages.length].id, kind, message, media: sql.json([]), scheduled_at: at, status,
+    meta_object_id: 'demo_obj_' + i, permalink_url: status === 'PUBLISHED' ? 'https://www.facebook.com/' : null,
+    error_message: status === 'FAILED' ? 'Meta ปฏิเสธโพสต์: วิดีโอสั้นเกินไปหรือรูปแบบไฟล์ไม่รองรับ (ตัวอย่าง)' : null, error_code: status === 'FAILED' ? 'OAuthException #100' : null,
+    created_by: anyUser?.id || null, updated_by: anyUser?.id || null, submitted_at: new Date(Date.now() - 864e5 * 2), published_at: status === 'PUBLISHED' ? at : null });
+});
+if (pubPages.length) await sql`insert into scheduled_posts ${sql(sp)}`;
+console.log(`เพิ่มข้อมูลตัวอย่าง: ${PAGES.length} เพจ, ${nPosts} โพสต์, ${cal.length} รายการปฏิทิน, ${sp.length} โพสต์ตั้งเวลา`);
 await sql.end();

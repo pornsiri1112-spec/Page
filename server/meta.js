@@ -2,7 +2,8 @@
 import crypto from 'node:crypto';
 import { env, requireEnv } from './core.js';
 
-export const SCOPES = ['pages_show_list', 'pages_read_engagement', 'read_insights', 'pages_read_user_content', 'business_management'];
+export const SCOPES = ['pages_show_list', 'pages_read_engagement', 'read_insights', 'pages_read_user_content', 'pages_manage_posts', 'business_management'];
+export const PUBLISH_TASKS = ['CREATE_CONTENT', 'MANAGE'];
 
 export class MetaError extends Error {
   constructor(err, status) {
@@ -32,6 +33,29 @@ export async function graph(path, params = {}, token) {
   const r = await fetch(url, { signal: AbortSignal.timeout(25000) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new MetaError(j.error, r.status);
+  return j;
+}
+
+// POST / DELETE with form-encoded params (publishing). Videos use the graph-video host.
+export async function graphWrite(method, path, params, token, { video } = {}) {
+  requireEnv('META_APP_ID', 'META_APP_SECRET');
+  const h = video ? (process.env.META_GRAPH_VIDEO_BASE || process.env.META_GRAPH_BASE || 'https://graph-video.facebook.com') : host();
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) if (v !== undefined && v !== null && v !== '') body.set(k, String(v));
+  body.set('access_token', token);
+  body.set('appsecret_proof', appsecretProof(token));
+  const r = await fetch(`${h}/${env.META_GRAPH_VERSION}${path}`, { method, body, signal: AbortSignal.timeout(50000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new MetaError(j.error, r.status);
+  return j;
+}
+// Reels upload step: Meta fetches the file from a public URL.
+export async function ruploadFromUrl(videoId, fileUrl, token, uploadUrl) {
+  let target = uploadUrl || `https://rupload.facebook.com/video-upload/${env.META_GRAPH_VERSION}/${videoId}`;
+  if (process.env.META_RUPLOAD_BASE) target = process.env.META_RUPLOAD_BASE + new URL(target).pathname;
+  const r = await fetch(target, { method: 'POST', headers: { Authorization: `OAuth ${token}`, file_url: fileUrl }, signal: AbortSignal.timeout(50000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error || j.success === false) throw new MetaError(j.error || { message: j.debug_info?.message || 'อัปโหลด Reels ไม่สำเร็จ' }, r.status);
   return j;
 }
 
