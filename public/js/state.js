@@ -15,7 +15,7 @@ const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TO
 export function ingest(b) {
   const [y, m, d] = b.today.split('-').map(Number);
   D.today = new Date(y, m - 1, d);
-  D.user = b.user; D.demo = b.demo; D.metaConfigured = b.metaConfigured; D.media = b.media || 'none'; D.schedule = b.schedule || D.schedule;
+  D.user = b.user; D.demo = b.demo; D.metaConfigured = b.metaConfigured; D.metaMissing = b.metaMissing || []; D.redirectUri = b.redirectUri; D.media = b.media || 'none'; D.schedule = b.schedule || D.schedule;
   const byId = new Map();
   D.pages = b.pages.map((r, k) => {
     const src = r.source_type || 'PUBLIC';

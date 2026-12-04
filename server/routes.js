@@ -101,7 +101,8 @@ on('GET', '/api/bootstrap', async (req, res) => {
   ]);
   json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched,
     media: mediaMode(), schedule: { minMinutes: MIN_MINUTES, maxDays: maxDays() },
-    metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL) });
+    metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL),
+    metaMissing: ['META_APP_ID', 'META_APP_SECRET', 'APP_URL'].filter(k => !env[k]), redirectUri: env.APP_URL ? `${env.APP_URL}/api/meta/callback` : null });
 });
 
 /* ===================== Meta connection ===================== */
