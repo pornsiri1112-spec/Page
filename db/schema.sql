@@ -205,26 +205,19 @@ CREATE TABLE IF NOT EXISTS content_calendar (
 CREATE INDEX IF NOT EXISTS content_calendar_date_idx ON content_calendar (scheduled_at);
 
 -- Support tables for the connection flow
--- Invite links let a page owner (e.g. an employee) connect their own page without a web login.
-CREATE TABLE IF NOT EXISTS connect_invites (
-  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  token_hash   text NOT NULL UNIQUE,       -- sha256 of the token in the link
-  label        text,
-  created_by   uuid REFERENCES users(id) ON DELETE SET NULL,
-  expires_at   timestamptz NOT NULL,
-  used_count   int NOT NULL DEFAULT 0,
-  created_at   timestamptz NOT NULL DEFAULT now()
-);
 -- Page list returned by OAuth, waiting for the user to pick pages (expires after 30 minutes).
 CREATE TABLE IF NOT EXISTS pending_connections (
   id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   meta_connection_id  uuid NOT NULL REFERENCES meta_connections(id) ON DELETE CASCADE,
-  invite_id           uuid REFERENCES connect_invites(id) ON DELETE CASCADE,
   user_id             uuid REFERENCES users(id) ON DELETE CASCADE,
   payload_ciphertext  bytea NOT NULL,      -- encrypted JSON incl. page tokens
   expires_at          timestamptz NOT NULL,
   created_at          timestamptz NOT NULL DEFAULT now()
 );
+
+-- v1.2: invite links were removed (one admin account connects every page). Clean up older databases.
+ALTER TABLE pending_connections DROP COLUMN IF EXISTS invite_id;
+DROP TABLE IF EXISTS connect_invites;
 
 -- ===================== Scheduled publishing (v1.1) =====================
 ALTER TABLE page_sources ADD COLUMN IF NOT EXISTS can_publish boolean NOT NULL DEFAULT false;  -- pages_manage_posts + CREATE_CONTENT
