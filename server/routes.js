@@ -4,6 +4,7 @@ import { db, env, json, redirect, readBody, cookies, setCookie, HttpError, requi
   encrypt, decrypt, sha256, randomToken, localDate, requireEnv } from './core.js';
 import { authUrl, exchangeCode, debugToken, graph, graphAll, graphWrite, publicToken, appsecretProof, MetaError, SCOPES, PUBLISH_TASKS } from './meta.js';
 import { syncPage, runDue } from './sync.js';
+import { ensureSchema } from './migrate.js';
 import { validatePost, submit, removeFromMeta, checkScheduled, logAction, mediaMode, maxDays, MIN_MINUTES } from './publish.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +18,7 @@ const uuid = s => /^[0-9a-f-]{36}$/i.test(s || '') ? s : (() => { throw new Http
 
 export async function handle(req, res) {
   try {
+    await ensureSchema();
     const url = new URL(req.url, 'http://local');
     let path = url.pathname;
     if (path === '/api' || path === '/api/index') path = '/api/' + (url.searchParams.get('path') || '');

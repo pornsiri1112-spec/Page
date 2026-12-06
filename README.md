@@ -60,11 +60,8 @@ GitHub Actions ทุกชั่วโมง ──► /api/sync/run ──► 
    | `BLOB_READ_WRITE_TOKEN` | ใส่ให้อัตโนมัติเมื่อเปิด **Vercel Blob** (Storage → Create → Blob → Connect) ใช้เก็บรูป/วิดีโอสำหรับโพสต์ |
    | `SCHEDULE_MAX_DAYS` | ไม่บังคับ ตั้งเวลาล่วงหน้าได้สูงสุดกี่วัน ค่าเริ่มต้น `29` |
 
-5. **สร้างตาราง:** ในเครื่อง ตั้ง `DATABASE_URL` ใน `.env` ให้ชี้ฐานข้อมูลจริง แล้วรัน
-   ```bash
-   npm install
-   npm run db:migrate
-   ```
+5. **ฐานข้อมูล:** ไม่ต้องสร้างตารางเอง ระบบสร้างและอัปเดตตารางให้อัตโนมัติตอนมีคนเปิดเว็บครั้งแรกหลัง deploy (ปิดได้ด้วย `AUTO_MIGRATE=false`)
+   ถ้าอยากสั่งเองจากเครื่อง: ตั้ง `DATABASE_URL` ใน `.env` แล้วรัน `npm install` และ `npm run db:migrate`
 6. Redeploy แล้วเปิด `https://<APP_URL>/api/health` ต้องได้ `{"ok":true,"db":true,"meta":true,"appUrl":true}`
 
 ## 3. ตั้งค่าแอปใน Meta for Developers
