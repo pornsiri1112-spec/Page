@@ -8,7 +8,7 @@ const invite = q.get('i');
 const state = { list: [], sel: new Set(), busy: false, missing: [] };
 const head = `<div class="logo" style="color:var(--t1);padding:0 0 16px"><b style="color:#fff">PM</b><span>Page Management<small style="color:var(--t2)">เชื่อมต่อเพจเข้าระบบ</small></span></div>`;
 const show = html => { box.innerHTML = head + html; };
-const fail = msg => show(`<div class="banner bad">${I('alert')}<span>${esc(msg)}</span></div>${invite ? `<a class="btn" style="margin-top:16px;text-decoration:none" href="/api/meta/connect?invite=${encodeURIComponent(invite)}">ลองเชื่อมต่ออีกครั้ง</a>` : ''}`);
+const fail = msg => show(`<div class="banner bad">${I('alert')}<span>${esc(msg)}${/not active|ไม่ได้|permission|สิทธิ์/i.test(msg) ? '<br><span class="cap">ถ้าเป็นเรื่องสิทธิ์ ให้ผู้ดูแลตรวจว่าเพิ่มบัญชีของคุณเป็น Tester ในแอป Meta แล้ว</span>' : ''}</span></div>${invite ? `<a class="btn" style="margin-top:16px;text-decoration:none" href="/api/meta/connect?invite=${encodeURIComponent(invite)}">ลองเชื่อมต่ออีกครั้ง</a>` : ''}`);
 
 function renderPick() {
   show(`<h1 style="font-size:22px;margin:0 0 4px">เลือกเพจที่จะเชื่อม</h1><p class="cap" style="margin:0 0 8px">ระบบจะอ่านข้อมูลโพสต์และยอดวิวของเพจที่เลือก และทีมจะใช้ตั้งเวลาโพสต์ลงเพจได้ ไม่แก้ไขหรือลบโพสต์เดิมของคุณ</p>
@@ -45,6 +45,7 @@ box.addEventListener('click', async e => {
     <p style="margin:0 0 12px">ทีมขอให้คุณเชื่อมต่อเพจ Facebook ที่คุณเป็นแอดมิน เพื่อให้ระบบดึงยอดวิวและข้อมูลโพสต์มาแสดงบนแดชบอร์ดของทีม</p>
     <div class="secn">${I('shield', 18)}<span>ระบบขอสิทธิ์<b>อ่านข้อมูลเพจ</b> และ<b>สร้าง/ตั้งเวลาโพสต์</b>ในนามเพจ (เพื่อให้ทีมตั้งเวลาโพสต์ได้) ไม่เห็นรหัสผ่านของคุณ · ยกเลิกได้ทุกเมื่อในการตั้งค่า Facebook</span></div>
     <a class="btn" style="width:100%;margin-top:18px;height:46px;text-decoration:none" href="/api/meta/connect?invite=${encodeURIComponent(invite)}">${I('link', 16)}เชื่อมต่อด้วย Facebook</a>
+    <p class="cap" style="margin:12px 0 0">ใช้บัญชี Facebook ที่เป็นแอดมินของเพจ ถ้า Facebook ขึ้นว่า <b>"App not active"</b> ให้แจ้งผู้ดูแลระบบเพิ่มบัญชีของคุณเป็นผู้ทดสอบ (Tester) แล้วกดยอมรับคำเชิญที่ developers.facebook.com/requests จากนั้นกดปุ่มนี้อีกครั้ง</p>
     <p class="cap" style="margin:12px 0 0">ลิงก์นี้ใช้ได้ถึง ${new Date(r.expires_at).toLocaleString('th-TH')}</p>`);
   } catch (err) { fail(err.message); }
 })();

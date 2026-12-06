@@ -226,6 +226,9 @@ CREATE TABLE IF NOT EXISTS pending_connections (
   created_at          timestamptz NOT NULL DEFAULT now()
 );
 
+-- Databases migrated with v1.2 (invite links briefly removed) lost this column; add it back.
+ALTER TABLE pending_connections ADD COLUMN IF NOT EXISTS invite_id uuid REFERENCES connect_invites(id) ON DELETE CASCADE;
+
 -- ===================== Scheduled publishing (v1.1) =====================
 ALTER TABLE page_sources ADD COLUMN IF NOT EXISTS can_publish boolean NOT NULL DEFAULT false;  -- pages_manage_posts + CREATE_CONTENT
 DO $$ BEGIN
