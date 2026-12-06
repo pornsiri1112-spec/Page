@@ -23,6 +23,7 @@ export function notifs() {
     if (p.status === 'SYNC_FAILED') a.push({ ic: 'alert', c: 'var(--bad)', t: `${p.name}: ซิงก์ล้มเหลว`, d: p.error || 'ต้องเชื่อมต่อใหม่', go: 'page-' + p.id });
     if (p.status === 'DISCONNECTED') a.push({ ic: 'alert', c: 'var(--bad)', t: `${p.name}: ถูกตัดการเชื่อมต่อ`, d: 'ไม่มีการอัปเดตข้อมูลจนกว่าจะเชื่อมใหม่', go: 'page-' + p.id });
   });
+  { const n = (D.areqs || []).filter(r => r.status === 'PENDING').length; if (n) a.unshift({ ic: 'users', c: 'var(--pri)', t: `คำขอเชื่อมต่อเพจใหม่ ${n} รายการ`, d: 'กดเพื่อตรวจสอบและอนุมัติ', go: 'connection' }); }
   D.sched.filter(x => x.status === 'FAILED' && Date.now() - x.created < 7 * 864e5).forEach(x => a.push({ ic: 'alert', c: 'var(--bad)', t: `โพสต์ตั้งเวลาไม่สำเร็จ: ${pg(x.page)?.name || ''}`, d: x.error || '', sched: x.id }));
   const top = D.posts.filter(x => x.views != null && x.day >= TODAY_I - 2).sort((a, b) => b.views - a.views)[0];
   if (top) a.push({ ic: 'eye', c: 'var(--pri)', t: `โพสต์มาแรง: ${top.title}`, d: `${pg(top.page).name} · ${kf(top.views)} views`, post: top.id });
@@ -126,7 +127,31 @@ export function scrConnection() {
     <dl class="kv"><dt>เชื่อมต่อเมื่อ</dt><dd>${fDY(c.connected)}</dd><dt>สถานะ Token</dt><dd>${StatusBadge(c.token)} ${c.tokenExp ? `<span class="cap">สิทธิ์เข้าถึงข้อมูลหมดอายุ ${fDY(c.tokenExp)}</span>` : ''}</dd><dt>ตรวจสอบล่าสุด</dt><dd>${rel(c.verified)}</dd></dl>
     <div class="grp">เพจภายใต้การเชื่อมต่อนี้ (${ps.length})</div>${ps.map(p => `<div class="rank"><div class="row" data-act="openPage" data-a="${p.id}">${PageName(p, 'Page ID ' + esc(p.ext))}<span class="vals">${StatusBadge(p.syncing ? 'SYNCING' : p.status)}<small>ซิงก์ ${rel(p.lastSync)}</small></span></div></div>`).join('') || EmptyState({ t: 'ไม่มีเพจ' })}</section>`;
   }).join('');
-  return `<section class="card"><div class="ch"><h2>เชื่อมต่อบัญชี Meta</h2></div>${stepper}${body}</section><div class="ch" style="margin:8px 0 0"><h2 class="sec">บัญชี Meta ที่เชื่อมต่อแล้ว (${D.conns.length})</h2></div>${mgmt || `<section class="card">${EmptyState({ t: 'ยังไม่ได้เชื่อมต่อ Facebook', d: 'กด Connect Facebook ด้านบนเพื่อเริ่ม', icon: 'link' })}</section>`}`;
+  return `<section class="card"><div class="ch"><h2>เชื่อมต่อบัญชี Meta</h2></div>${stepper}${body}</section>${RequestsCard()}<div class="ch" style="margin:8px 0 0"><h2 class="sec">บัญชี Meta ที่เชื่อมต่อแล้ว (${D.conns.length})</h2></div>${mgmt || `<section class="card">${EmptyState({ t: 'ยังไม่ได้เชื่อมต่อ Facebook', d: 'กด Connect Facebook ด้านบนเพื่อเริ่ม', icon: 'link' })}</section>`}`;
+}
+
+/* Access requests: owner submits profile → admin adds as Tester → approve → invite link */
+const REQ_ST = { PENDING: ['รออนุมัติ', 'b-warn'], APPROVED: ['อนุมัติแล้ว รอเจ้าของเพจกดเชื่อม', 'b-info'], CONNECTED: ['เชื่อมแล้ว', 'b-ok'], REJECTED: ['ไม่อนุมัติ', 'b-mute'] };
+function RequestsCard() {
+  const list = D.areqs || [], open = list.filter(r => r.status !== 'CONNECTED' && r.status !== 'REJECTED'), done = list.filter(r => r.status === 'CONNECTED' || r.status === 'REJECTED');
+  const row = r => `<div class="mtile" style="align-items:flex-start;flex-wrap:wrap">
+    <span class="pav" style="width:40px;height:40px;background:var(--acc)">${esc(r.name.charAt(0))}</span>
+    <div class="mt-info" style="min-width:200px"><span><b style="font-weight:600">${esc(r.name)}</b> <span class="badge ${REQ_ST[r.status][1]}">${REQ_ST[r.status][0]}</span></span>
+      <span class="cap">เพจ: ${esc(r.pages || '—')}${r.contact ? ' · ติดต่อ: ' + esc(r.contact) : ''} · ส่งเมื่อ ${fDT(r.created)}</span>
+      <a class="cap" href="${esc(r.profile_url)}" target="_blank" rel="noopener" style="overflow-wrap:anywhere">${I('ext', 12)} ${esc(r.profile_url)}</a>
+      ${r.status === 'PENDING' || r.status === 'APPROVED' ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+        ${r.tester_added ? `<span class="badge b-ok">${I('check', 12)}เพิ่มเป็น Tester แล้ว</span>` : `<button class="btn2" style="height:34px" data-act="reqTester" data-a="${r.id}" ${D.metaConfigured ? '' : 'disabled'}>1. เพิ่มเป็น Tester</button><button class="btn2" style="height:34px" data-act="reqTesterDone" data-a="${r.id}">เพิ่มเองแล้ว</button>`}
+        ${r.status === 'PENDING' ? `<button class="btn" style="height:34px" data-act="reqApprove" data-a="${r.id}">2. อนุมัติและออกลิงก์</button><button class="btn2" style="height:34px;color:var(--bad);border-color:var(--bad)" data-act="reqReject" data-a="${r.id}">ไม่อนุมัติ</button>` : ''}
+      </div>` : ''}
+      ${r.status === 'APPROVED' && r.invite_url ? `<div class="linkbox" style="margin-top:8px"><input id="req-url-${r.id}" readonly value="${esc(r.invite_url)}"><button class="btn" style="height:40px" data-act="reqCopy" data-a="${r.id}">${I('copy', 16)}คัดลอกลิงก์</button></div><span class="cap">ส่งลิงก์นี้ให้ ${esc(r.name)} หรือให้เขาเปิดหน้าติดตามสถานะของตัวเอง ลิงก์จะขึ้นให้ที่นั่นอัตโนมัติ${r.invite_expires_at ? ' · ใช้ได้ถึง ' + fDT(new Date(r.invite_expires_at)) : ''}</span>` : ''}
+    </div>
+    <button class="ib" title="ลบคำขอ" data-act="reqDelete" data-a="${r.id}">${I('trash', 16)}</button></div>`;
+  const formUrl = D.requestFormUrl && D.requestFormUrl.startsWith('http') ? D.requestFormUrl : location.origin + '/request.html';
+  return `<section class="card"><div class="ch"><div><h2>คำขอเชื่อมต่อจากเจ้าของเพจ ${open.length ? `<span class="badge b-warn">${open.length}</span>` : ''}</h2><span class="cap">เจ้าของเพจส่งโปรไฟล์ → คุณเพิ่มเป็น Tester และอนุมัติ → ระบบออกลิงก์ให้เขากดเชื่อม</span></div></div>
+  <div class="secn" style="margin-bottom:14px;flex-wrap:wrap">${I('share', 18)}<span style="flex:1;min-width:220px"><b>ลิงก์ฟอร์มขอเชื่อมต่อ</b> (ส่งให้พนักงานทุกคนใช้ลิงก์เดียวกันได้)<div class="linkbox" style="margin-top:6px"><input id="req-form-url" readonly value="${esc(formUrl)}"><button class="btn2" style="height:40px" data-act="reqCopyForm">${I('copy', 16)}คัดลอก</button></div></span></div>
+  ${D.metaConfigured ? '' : `<div class="banner warn" style="margin-bottom:12px">${I('alert')}<span>ปุ่ม "เพิ่มเป็น Tester" อัตโนมัติจะใช้ได้หลังตั้งค่า Meta App · ระหว่างนี้เพิ่มเองในหน้า Meta แล้วกด "เพิ่มเองแล้ว"</span></div>`}
+  <div class="mtiles">${open.map(row).join('') || EmptyState({ t: 'ยังไม่มีคำขอใหม่', d: 'ส่งลิงก์ฟอร์มด้านบนให้เจ้าของเพจ', icon: 'users' })}</div>
+  ${done.length ? `<details style="margin-top:12px"><summary class="cap" style="cursor:pointer">คำขอที่เสร็จแล้ว (${done.length})</summary><div class="mtiles" style="margin-top:8px">${done.map(row).join('')}</div></details>` : ''}</section>`;
 }
 
 /* ================= SCREEN 03 PAGE MANAGEMENT ================= */
@@ -318,7 +343,7 @@ export function Modal() {
   if (m.kind === 'day') { const d = new Date(m.d), E = D.cal.filter(e => sameDay(e.date, d) && (S.calPage === 'all' || e.page === S.calPage)).sort((a, b) => a.date - b.date); inner = `<h2>${WD[d.getDay()]} ${fDY(d)}</h2>${E.map(e => `<button class="ev st-${e.status}" style="--c:${pg(e.page)?.color || '#999'};font-size:14px;padding:8px 10px;margin-top:6px" data-act="calEdit" data-a="${e.id}">${hm(e.date)} · ${esc(pg(e.page)?.name || '')} · ${esc(e.title)}</button>`).join('')}<div class="mact"><button class="btn2" data-act="closeModal">ปิด</button></div>`; }
   if (m.kind === 'compose') inner = Composer(m);
   if (m.kind === 'sched') inner = SchedDetail(m);
-  if (m.kind === 'info') inner = `<h2>${esc(m.title)}</h2><p style="font-size:14px">${esc(m.desc)}</p><div class="mact"><button class="btn" data-act="closeModal">ตกลง</button></div>`;
+  if (m.kind === 'info') inner = `<h2>${esc(m.title)}</h2><p style="font-size:14px;white-space:pre-line">${esc(m.desc)}</p><div class="mact">${m.link ? `<a class="btn2" href="${esc(m.link)}" target="_blank" rel="noopener" style="text-decoration:none">${I('ext', 16)}เปิดหน้า Meta</a>` : ''}<button class="btn" data-act="closeModal">ตกลง</button></div>`;
   return `<div class="ov" data-act="ovClose"><div class="modal ${m.kind === 'compose' && !m.results ? 'wide' : ''}" role="dialog" aria-modal="true">${inner}</div></div>`;
 }
 

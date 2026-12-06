@@ -110,6 +110,14 @@ Workflow อยู่ที่ `.github/workflows/sync.yml` (กด Run workflow
 | **ลิงก์เชิญ (Invite)** | เพจของพนักงาน | ✅ | กด "สร้างลิงก์ให้เจ้าของเพจกดเชื่อม" → ส่งลิงก์ → พนักงานกดเชื่อมด้วย Facebook ของตัวเอง (ไม่ต้องมีบัญชีเว็บ) |
 | **Public** | เพจภายนอก/คู่แข่ง | ❌ ไม่รองรับ | จัดการเพจ → เพิ่มเพจ → Add Public Page (ต้องได้ **Page Public Content Access** จาก Meta ก่อนจึงจะซิงก์โพสต์ได้) |
 
+### ฟอร์มขอเชื่อมต่อ (แนะนำสำหรับเพจของพนักงาน)
+
+1. คัดลอก **ลิงก์ฟอร์มขอเชื่อมต่อ** (`<APP_URL>/request.html`) จากหน้า การเชื่อมต่อ Facebook ส่งให้พนักงานทุกคน (ลิงก์เดียวใช้ได้ทุกคน)
+2. พนักงานกรอกชื่อ **ลิงก์โปรไฟล์ Facebook ที่ถือเพจ** และชื่อเพจ แล้วได้ **ลิงก์ติดตามสถานะ** ส่วนตัวไว้
+3. คำขอขึ้นในหน้า การเชื่อมต่อ Facebook และกระดิ่งแจ้งเตือน → กด **เพิ่มเป็น Tester** (ระบบลองเพิ่มผ่าน Graph API `/{app-id}/roles` ให้ ถ้า Meta ไม่ยอม จะเปิดหน้า Meta ให้เพิ่มเอง แล้วกด "เพิ่มเองแล้ว") → กด **อนุมัติและออกลิงก์**
+4. ลิงก์เชื่อมต่อ (ใช้ได้ 14 วัน) ขึ้นให้คัดลอกส่ง และขึ้นในหน้าติดตามสถานะของพนักงานอัตโนมัติ พร้อมปุ่มกดยอมรับคำเชิญ Tester
+5. พนักงานเชื่อมเพจเสร็จ คำขอเปลี่ยนเป็น **เชื่อมแล้ว** เอง
+
 **ลิงก์เชิญคือวิธีหลักสำหรับเพจของพนักงาน:** เจ้าของเพจกดเชื่อมด้วย Facebook ของตัวเอง บริษัทได้แค่สิทธิ์เข้าถึง ไม่ต้องโอนเพจ และความเสี่ยงกระจายออกไป ถ้าบัญชีใครโดนปิด กระทบแค่เพจของคนนั้น (ให้คนนั้นกดลิงก์ใหม่ด้วยบัญชีอื่นที่เป็นแอดมินเพจ)
 
 ⚠ **ช่วงที่แอปยังไม่ผ่าน App Review:** ต้องเพิ่มบัญชีของเจ้าของเพจเป็น **Tester** (App roles → Roles) และให้เขากด Accept ที่ https://developers.facebook.com/requests/ ก่อนส่งลิงก์ ไม่เช่นนั้น Facebook จะขึ้นหน้า **"App not active"**
@@ -163,6 +171,7 @@ server/publish.js       โพสต์/ตั้งเวลาโพสต์�
 db/schema.sql           12 ตารางตามสเปก Part 7 + connect_invites, pending_connections
 public/index.html       แอปหลัก
 public/connect.html     หน้าลิงก์เชิญสำหรับเจ้าของเพจ
+public/request.html     ฟอร์มขอเชื่อมต่อ + หน้าติดตามสถานะของเจ้าของเพจ
 public/app.css          Design tokens + components (สเปก Part 1)
 public/js/components.js Shared components 20 ตัว (AppSidebar, KPIStatCard, DataTable, ...)
 public/js/screens.js    Screen 00–08
@@ -179,6 +188,7 @@ test/                   integration test กับ Graph API จำลอง
 | กลุ่ม | Endpoint |
 |---|---|
 | Auth | `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/session` |
+| Access requests | `POST /api/access-requests` (สาธารณะ) · `GET /api/access-requests/status?t=` (สาธารณะ) · `GET /api/access-requests` · `POST /api/access-requests/:id/add-tester` · `POST /api/access-requests/:id/tester-done` · `POST /api/access-requests/:id/approve` · `POST /api/access-requests/:id/reject` · `DELETE /api/access-requests/:id` |
 | Meta | `GET /api/meta/connect` · `GET /api/meta/callback` · `GET /api/meta/pending/:id` · `POST /api/meta/select-pages` · `GET /api/meta/connections` · `POST /api/meta/reconnect` · `POST /api/meta/connections/:id/disconnect` · `POST /api/meta/invites` · `GET /api/meta/invite-check` |
 | Pages | `GET /api/pages` · `POST /api/pages/public/validate` · `POST /api/pages/public` · `GET /api/pages/:id` · `DELETE /api/pages/:id` · `POST /api/pages/:id/sync` |
 | Posts | `GET /api/posts` · `GET /api/posts/:id` · `GET /api/posts/:id/metrics` |

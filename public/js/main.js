@@ -306,6 +306,30 @@ const A = {
     render();
   },
   copyInvite: () => copyText(S.modal.url, 'inv-url'),
+  reqCopyForm: () => copyText(document.getElementById('req-form-url').value, 'req-form-url'),
+  reqCopy: a => copyText(document.getElementById('req-url-' + a).value, 'req-url-' + a),
+  reqTester: async a => {
+    const r = await api(`/api/access-requests/${a}/add-tester`, { method: 'POST' });
+    if (r.ok) toast('เพิ่มเป็น Tester แล้ว ให้เจ้าของเพจกดยอมรับที่ developers.facebook.com/requests', 'success');
+    else {
+      const x = D.areqs.find(q => q.id === a);
+      try { await navigator.clipboard.writeText(x.profile_url); } catch { /* ignore */ }
+      S.modal = { kind: 'info', title: 'เพิ่ม Tester ในหน้า Meta', desc: `${r.message}\n\nผมคัดลอกลิงก์โปรไฟล์ไว้ให้แล้ว: เปิดหน้า Meta → Add People → เลือก Tester → วางลิงก์หรือ ID → Add แล้วกลับมากด "เพิ่มเองแล้ว"`, link: r.manual_url };
+      render();
+    }
+    await load({ quiet: true });
+  },
+  reqTesterDone: async a => { await api(`/api/access-requests/${a}/tester-done`, { method: 'POST' }); await load({ quiet: true }); },
+  reqApprove: a => {
+    const x = D.areqs.find(q => q.id === a);
+    confirmDialog(`อนุมัติคำขอของ ${x.name}?`, x.tester_added ? 'ระบบจะออกลิงก์เชื่อมต่อ (ใช้ได้ 14 วัน) ให้คุณคัดลอกส่ง และขึ้นในหน้าติดตามสถานะของเขาด้วย' : 'ยังไม่ได้เพิ่มเขาเป็น Tester ถ้าแอป Meta ยังไม่ผ่าน App Review เขาจะเจอหน้า "App not active" ตอนกดลิงก์ อนุมัติต่อเลยไหม', 'อนุมัติและออกลิงก์', async () => {
+      await api(`/api/access-requests/${a}/approve`, { method: 'POST' });
+      toast('อนุมัติแล้ว คัดลอกลิงก์ส่งให้เจ้าของเพจได้เลย', 'success');
+      await load({ quiet: true });
+    }, false);
+  },
+  reqReject: a => { const x = D.areqs.find(q => q.id === a); confirmDialog(`ไม่อนุมัติคำขอของ ${x.name}?`, 'เจ้าของเพจจะเห็นว่าคำขอไม่ได้รับการอนุมัติในหน้าติดตามสถานะ', 'ไม่อนุมัติ', async () => { await api(`/api/access-requests/${a}/reject`, { method: 'POST', body: {} }); await load({ quiet: true }); }); },
+  reqDelete: a => confirmDialog('ลบคำขอนี้?', 'ลบออกจากรายการ (เพจที่เชื่อมแล้วไม่ได้รับผลกระทบ)', 'ลบ', async () => { await api(`/api/access-requests/${a}`, { method: 'DELETE' }); await load({ quiet: true }); }),
   connSync: async a => { const ps = D.pages.filter(p => p.conn === a && p.status !== 'DISCONNECTED'); for (const p of ps) await syncOne(p); await load({ quiet: true }); },
   connReconnect: a => { const c = D.conns.find(x => x.id === a); confirmDialog('Reconnect ' + c.name, 'ระบบจะพาไปหน้าอนุญาตของ Meta ให้เจ้าของบัญชีนี้ล็อกอินและยืนยัน เพื่อต่ออายุ Token ของทุกเพจภายใต้บัญชี', 'ไปที่ Meta', () => { location.href = '/api/meta/connect'; }, false); },
   connDisconnect: a => {

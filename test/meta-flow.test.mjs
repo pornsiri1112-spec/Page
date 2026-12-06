@@ -75,6 +75,7 @@ const graphServer = http.createServer(async (req, res) => {
     let r;
     if (req.method === 'DELETE') r = { success: true };
     else if (p === '/me/permissions') r = { success: true };
+    else if (p === '/123/roles') r = { success: true };
     else if (/\/feed$/.test(p)) r = { id: 'p-1_feed' + (++seq) };
     else if (/\/photos$/.test(p)) { const id = 'photo' + (++seq); r = f.published === 'true' ? { id, post_id: 'p-1_ps' + seq } : { id }; }
     else if (/\/videos$/.test(p)) r = { id: 'video' + (++seq) };
@@ -187,6 +188,33 @@ test('Meta connect → select → sync → invite → revoke → disconnect', { 
   assert.equal((await call(`/api/meta/pending/${p2}`, { jar: false })).r.status, 403, 'pending needs the invite token');
   const sel2 = await call('/api/meta/select-pages', { method: 'POST', jar: false, body: { pending: p2, invite: it, pageIds: ['p-2'] } });
   assert.equal(sel2.json.pages[0].name, 'เพจทดสอบสอง');
+
+  // 6b. Access request: owner submits profile → admin adds Tester + approves → owner connects with the issued link
+  const badReq = await call('/api/access-requests', { method: 'POST', jar: false, body: { name: 'ก', profile_url: 'https://example.com/x', pages: 'เพจ' } });
+  assert.equal(badReq.r.status, 400, 'profile must be a facebook.com link');
+  const hp = await call('/api/access-requests', { method: 'POST', jar: false, body: { name: 'bot', profile_url: 'https://www.facebook.com/x', pages: 'x', website: 'spam' } });
+  assert.equal(hp.json.status_url, undefined, 'honeypot submissions are dropped');
+  const ar = await call('/api/access-requests', { method: 'POST', jar: false, body: { name: 'น้องเอ', profile_url: 'https://www.facebook.com/profile.php?id=100055', pages: 'เพจทดสอบสอง', contact: 'line: a' } });
+  assert.equal(ar.r.status, 201);
+  const stTok = new URL(ar.json.status_url).searchParams.get('t');
+  assert.equal((await call(`/api/access-requests/status?t=${stTok}`, { jar: false })).json.status, 'PENDING');
+  assert.equal((await call('/api/access-requests', { jar: false })).r.status, 401, 'list needs login');
+  const [areq] = (await call('/api/access-requests')).json.items;
+  const at = await call(`/api/access-requests/${areq.id}/add-tester`, { method: 'POST' });
+  assert.equal(at.json.ok, true, JSON.stringify(at.json));
+  const rw = [...writes].reverse().find(w => w.path === '/123/roles');
+  assert.deepEqual([rw.params.user, rw.params.role], ['100055', 'testers']);
+  const ap = await call(`/api/access-requests/${areq.id}/approve`, { method: 'POST' });
+  const s2 = (await call(`/api/access-requests/status?t=${stTok}`, { jar: false })).json;
+  assert.equal(s2.status, 'APPROVED');
+  assert.equal(s2.invite_url, ap.json.invite_url, 'owner sees the same link on the status page');
+  const it3 = new URL(s2.invite_url).searchParams.get('i');
+  const ic3 = await call(`/api/meta/connect?invite=${it3}`, { jar: false });
+  const st3 = new URL(ic3.r.headers.get('location')).searchParams.get('state');
+  const cb3 = await call(`/api/meta/callback?code=y&state=${st3}`, { headers: { cookie: cookieOf(ic3.set, 'pm_oauth') }, jar: false });
+  const p3 = new URLSearchParams(cb3.r.headers.get('location').split('?')[1]).get('pending');
+  await call('/api/meta/select-pages', { method: 'POST', jar: false, body: { pending: p3, invite: it3, pageIds: ['p-2'] } });
+  assert.equal((await call(`/api/access-requests/status?t=${stTok}`, { jar: false })).json.status, 'CONNECTED');
 
   // 7. Cron endpoint syncs due pages; requires the secret
   assert.equal((await call('/api/cron/sync', { jar: false })).r.status, 401);

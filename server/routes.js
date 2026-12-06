@@ -2,7 +2,7 @@
 import bcrypt from 'bcryptjs';
 import { db, env, json, redirect, readBody, cookies, setCookie, HttpError, requireUser, getUser, signJwt, verifyJwt,
   encrypt, decrypt, sha256, randomToken, localDate, requireEnv } from './core.js';
-import { authUrl, exchangeCode, debugToken, graph, graphAll, publicToken, appsecretProof, MetaError, SCOPES, PUBLISH_TASKS } from './meta.js';
+import { authUrl, exchangeCode, debugToken, graph, graphAll, graphWrite, publicToken, appsecretProof, MetaError, SCOPES, PUBLISH_TASKS } from './meta.js';
 import { syncPage, runDue } from './sync.js';
 import { validatePost, submit, removeFromMeta, checkScheduled, logAction, mediaMode, maxDays, MIN_MINUTES } from './publish.js';
 import fs from 'node:fs';
@@ -63,7 +63,7 @@ on('GET', '/api/auth/session', async (req, res) => {
 on('GET', '/api/bootstrap', async (req, res) => {
   const user = await requireUser(req);
   const sql = db();
-  const [pages, metrics, posts, jobs, conns, cal, sched] = await Promise.all([
+  const [pages, metrics, posts, jobs, conns, cal, sched, areqs] = await Promise.all([
     sql`select p.id, p.meta_page_id, p.name, p.page_url, p.avatar_url, p.category, p.followers_count::float8 as followers_count, p.status, p.last_synced_at, p.last_sync_error,
           p.is_demo, p.added_at, s.source_type, s.meta_connection_id, s.has_insights, s.can_publish, t.status as token_status, t.data_access_expires_at, t.expires_at as token_expires_at
         from facebook_pages p
@@ -98,8 +98,10 @@ on('GET', '/api/bootstrap', async (req, res) => {
           sp.error_message, sp.created_at, sp.submitted_at, sp.published_at, u.display_name as created_by_name, u2.display_name as updated_by_name
         from scheduled_posts sp left join users u on u.id=sp.created_by left join users u2 on u2.id=sp.updated_by
         where coalesce(sp.scheduled_at, sp.created_at) > now() - interval '180 days' order by coalesce(sp.scheduled_at, sp.created_at)`,
+    sql`select a.*, u.display_name as reviewed_by_name, i.expires_at as invite_expires_at from access_requests a
+        left join users u on u.id=a.reviewed_by left join connect_invites i on i.id=a.invite_id order by (a.status='PENDING') desc, a.created_at desc limit 200`,
   ]);
-  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched,
+  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched, accessRequests: areqs.map(r => reqView(r, true)), requestFormUrl: `${env.APP_URL || ''}/request.html`, metaAppId: env.META_APP_ID || null,
     media: mediaMode(), schedule: { minMinutes: MIN_MINUTES, maxDays: maxDays() },
     metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL),
     metaMissing: ['META_APP_ID', 'META_APP_SECRET', 'APP_URL'].filter(k => !env[k]), redirectUri: env.APP_URL ? `${env.APP_URL}/api/meta/callback` : null });
@@ -202,7 +204,10 @@ on('POST', '/api/meta/select-pages', async (req, res) => {
     created.push(pg);
   }
   await sql`delete from pending_connections where id=${row.id}`;
-  if (row.invite_id) await sql`update connect_invites set used_count=used_count+1 where id=${row.invite_id}`;
+  if (row.invite_id) {
+    await sql`update connect_invites set used_count=used_count+1 where id=${row.invite_id}`;
+    await sql`update access_requests set status='CONNECTED', connected_at=now() where invite_id=${row.invite_id} and status='APPROVED'`;
+  }
   json(res, 200, { pages: created });
 });
 on('GET', '/api/meta/connections', async (req, res) => {
@@ -234,17 +239,103 @@ on('POST', '/api/meta/connections/:id/disconnect', async (req, res, { params }) 
   }
   json(res, 200, { ok: true, pages: pages.length });
 });
+async function createInvite(userId, label, days = 7) {
+  const token = randomToken(24);
+  const [i] = await db()`insert into connect_invites (token_hash, label, created_by, expires_at)
+    values (${sha256(token)}, ${label}, ${userId}, now() + make_interval(days => ${Math.min(30, Math.max(1, +days || 7))})) returning id, expires_at`;
+  return { id: i.id, token, expires_at: i.expires_at, url: `${env.APP_URL || ''}/connect.html?i=${token}` };
+}
 on('POST', '/api/meta/invites', async (req, res) => {
   const user = await requireUser(req);
   const { label = null, days = 7 } = await readBody(req);
-  const token = randomToken(24);
-  const [i] = await db()`insert into connect_invites (token_hash, label, created_by, expires_at)
-    values (${sha256(token)}, ${label}, ${user.id}, now() + make_interval(days => ${Math.min(30, Math.max(1, +days || 7))})) returning expires_at`;
-  json(res, 200, { url: `${env.APP_URL || ''}/connect.html?i=${token}`, expires_at: i.expires_at });
+  const inv = await createInvite(user.id, label, days);
+  json(res, 200, { url: inv.url, expires_at: inv.expires_at });
 });
 on('GET', '/api/meta/invite-check', async (req, res, { query }) => {
   const i = await inviteFromToken(query.i);
   json(res, 200, { ok: true, label: i.label, expires_at: i.expires_at });
+});
+
+/* ===================== Access requests (owner submits profile → admin approves → invite link) ===================== */
+const profileId = url => {
+  const m = String(url).match(/facebook\.com\/(?:profile\.php\?id=(\d+)|people\/[^/]+\/(\d+)|([A-Za-z0-9.]{5,}))(?:[/?#]|$)/i);
+  if (!m) return null;
+  const id = m[1] || m[2] || m[3];
+  return ['profile.php', 'share', 'people', 'groups', 'pages', 'watch', 'reel', 'story.php'].includes(id) ? null : id;
+};
+const reqView = (r, withInvite) => ({ id: r.id, name: r.name, profile_url: r.profile_url, pages: r.pages, contact: r.contact, status: r.status, tester_added: r.tester_added,
+  note: r.note, created_at: r.created_at, reviewed_at: r.reviewed_at, connected_at: r.connected_at, reviewed_by_name: r.reviewed_by_name,
+  invite_url: withInvite && r.invite_token_ciphertext && r.status === 'APPROVED' ? `${env.APP_URL || ''}/connect.html?i=${decrypt(r.invite_token_ciphertext)}` : null,
+  invite_expires_at: r.invite_expires_at || null });
+// Public: submit a request (no login). Basic abuse limits: honeypot field, size limits, cap on open requests.
+on('POST', '/api/access-requests', async (req, res) => {
+  const b = await readBody(req);
+  if (b.website) return json(res, 200, { ok: true });   // honeypot: bots fill hidden fields
+  const name = String(b.name || '').trim().slice(0, 120), profile = String(b.profile_url || '').trim().slice(0, 300);
+  const pages = String(b.pages || '').trim().slice(0, 1000), contact = String(b.contact || '').trim().slice(0, 200);
+  if (!name) throw new HttpError(400, 'กรุณาใส่ชื่อ');
+  if (!/^https?:\/\/(www\.|m\.|web\.)?facebook\.com\/\S+/i.test(profile)) throw new HttpError(400, 'ลิงก์โปรไฟล์ต้องเป็นลิงก์ facebook.com (เปิด facebook.com/me แล้วคัดลอกที่อยู่เว็บ)');
+  if (!pages) throw new HttpError(400, 'กรุณาใส่ชื่อหรือลิงก์เพจที่ต้องการเชื่อม');
+  const sql = db();
+  const [{ n }] = await sql`select count(*)::int as n from access_requests where status='PENDING'`;
+  if (n >= 200) throw new HttpError(429, 'มีคำขอค้างอยู่มากเกินไป กรุณาติดต่อผู้ดูแลระบบ');
+  const [dup] = await sql`select id from access_requests where profile_url=${profile} and status in ('PENDING','APPROVED') and created_at > now() - interval '1 day'`;
+  if (dup) throw new HttpError(409, 'ส่งคำขอนี้ไปแล้ว ใช้ลิงก์ติดตามสถานะที่ได้รับตอนส่งครั้งแรก หรือติดต่อผู้ดูแลระบบ');
+  const token = randomToken(24);
+  await sql`insert into access_requests (status_token_hash, name, profile_url, pages, contact) values (${sha256(token)}, ${name}, ${profile}, ${pages}, ${contact || null})`;
+  json(res, 201, { ok: true, status_url: `${env.APP_URL || ''}/request.html?t=${token}` });
+});
+// Public: the owner's private status page
+on('GET', '/api/access-requests/status', async (req, res, { query }) => {
+  const [r] = await db()`select a.*, i.expires_at as invite_expires_at from access_requests a left join connect_invites i on i.id=a.invite_id where status_token_hash=${sha256(String(query.t || ''))}`;
+  if (!r) throw new HttpError(404, 'ไม่พบคำขอ ลิงก์อาจไม่ถูกต้อง');
+  const v = reqView(r, true);
+  json(res, 200, { name: v.name, status: v.status, tester_added: v.tester_added, pages: v.pages, note: v.note, created_at: v.created_at, invite_url: v.invite_url, invite_expires_at: v.invite_expires_at });
+});
+on('GET', '/api/access-requests', async (req, res) => {
+  await requireUser(req);
+  const rows = await db()`select a.*, u.display_name as reviewed_by_name, i.expires_at as invite_expires_at from access_requests a
+    left join users u on u.id=a.reviewed_by left join connect_invites i on i.id=a.invite_id order by (a.status='PENDING') desc, a.created_at desc limit 200`;
+  json(res, 200, { items: rows.map(r => reqView(r, true)) });
+});
+const loadReq = async id => { const [r] = await db()`select * from access_requests where id=${uuid(id)}`; if (!r) throw new HttpError(404, 'ไม่พบคำขอ'); return r; };
+// Try to add the owner as a Tester through the Graph API. Meta may refuse (e.g. usernames / privacy); the UI then falls back to the Meta dashboard.
+on('POST', '/api/access-requests/:id/add-tester', async (req, res, { params }) => {
+  await requireUser(req);
+  const r = await loadReq(params.id);
+  requireEnv('META_APP_ID', 'META_APP_SECRET');
+  const who = profileId(r.profile_url);
+  const manual = `https://developers.facebook.com/apps/${env.META_APP_ID}/roles/roles/`;
+  if (!who) return json(res, 200, { ok: false, manual_url: manual, message: 'อ่าน ID จากลิงก์โปรไฟล์นี้ไม่ได้ กรุณาเพิ่มในหน้า Meta เอง' });
+  try {
+    await graphWrite('POST', `/${env.META_APP_ID}/roles`, { user: who, role: 'testers' }, publicToken());
+    await db()`update access_requests set tester_added=true where id=${r.id}`;
+    json(res, 200, { ok: true });
+  } catch (e) {
+    json(res, 200, { ok: false, manual_url: manual, message: `Meta ไม่ยอมให้เพิ่มอัตโนมัติ (${e.message}) กรุณาเพิ่มในหน้า Meta เอง แล้วกด "เพิ่มแล้ว"` });
+  }
+});
+on('POST', '/api/access-requests/:id/tester-done', async (req, res, { params }) => {
+  await requireUser(req);
+  await db()`update access_requests set tester_added=true where id=${(await loadReq(params.id)).id}`;
+  json(res, 200, { ok: true });
+});
+on('POST', '/api/access-requests/:id/approve', async (req, res, { params }) => {
+  const user = await requireUser(req), r = await loadReq(params.id);
+  if (!['PENDING', 'APPROVED', 'REJECTED'].includes(r.status)) throw new HttpError(409, 'คำขอนี้เชื่อมต่อเสร็จแล้ว');
+  const inv = await createInvite(user.id, `คำขอของ ${r.name}`, 14);
+  await db()`update access_requests set status='APPROVED', invite_id=${inv.id}, invite_token_ciphertext=${encrypt(inv.token)}, reviewed_by=${user.id}, reviewed_at=now(), note=null where id=${r.id}`;
+  json(res, 200, { ok: true, invite_url: inv.url, expires_at: inv.expires_at });
+});
+on('POST', '/api/access-requests/:id/reject', async (req, res, { params }) => {
+  const user = await requireUser(req), r = await loadReq(params.id), { note = null } = await readBody(req);
+  await db()`update access_requests set status='REJECTED', note=${note ? String(note).slice(0, 300) : null}, reviewed_by=${user.id}, reviewed_at=now() where id=${r.id}`;
+  json(res, 200, { ok: true });
+});
+on('DELETE', '/api/access-requests/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  await db()`delete from access_requests where id=${(await loadReq(params.id)).id}`;
+  json(res, 200, { ok: true });
 });
 
 /* ===================== Pages ===================== */

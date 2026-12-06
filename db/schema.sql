@@ -278,3 +278,25 @@ CREATE TABLE IF NOT EXISTS scheduled_post_logs (
   created_at         timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS scheduled_post_logs_idx ON scheduled_post_logs (scheduled_post_id, created_at);
+
+-- ===================== Access requests (v1.3) =====================
+-- A page owner submits their Facebook profile; an admin adds them as a Meta app Tester, approves,
+-- and the system issues a personal invite link. The owner follows progress on a private status page.
+CREATE TABLE IF NOT EXISTS access_requests (
+  id                       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  status_token_hash        text NOT NULL UNIQUE,      -- sha256 of the token in the owner's status link
+  name                     text NOT NULL,
+  profile_url              text NOT NULL,
+  pages                    text,                      -- page names/links the owner wants to connect (free text)
+  contact                  text,
+  status                   text NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','APPROVED','REJECTED','CONNECTED')),
+  tester_added             boolean NOT NULL DEFAULT false,
+  invite_id                uuid REFERENCES connect_invites(id) ON DELETE SET NULL,
+  invite_token_ciphertext  bytea,                     -- encrypted raw invite token so both sides can see the link
+  note                     text,
+  reviewed_by              uuid REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at              timestamptz,
+  connected_at             timestamptz,
+  created_at               timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS access_requests_status_idx ON access_requests (status, created_at DESC);
