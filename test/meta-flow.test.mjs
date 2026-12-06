@@ -98,7 +98,7 @@ async function call(path, { method = 'GET', body, jar = true, headers = {} } = {
 }
 const cookieOf = (set, name) => set.map(s => s.split(';')[0]).find(s => s.startsWith(name + '='));
 
-test('Meta connect → select → sync → publish → revoke → disconnect', { skip: !DBURL && 'TEST_DATABASE_URL not set' }, async t => {
+test('Meta connect → select → sync → invite → revoke → disconnect', { skip: !DBURL && 'TEST_DATABASE_URL not set' }, async t => {
   await new Promise(r => graphServer.listen(0, r));
   G = `http://127.0.0.1:${graphServer.address().port}`;
   Object.assign(process.env, { DATABASE_URL: DBURL, META_APP_ID: '123', META_APP_SECRET: SECRET, META_GRAPH_BASE: G, META_GRAPH_VIDEO_BASE: G, META_RUPLOAD_BASE: G, META_DIALOG_BASE: 'https://dialog.test',
@@ -145,9 +145,9 @@ test('Meta connect → select → sync → publish → revoke → disconnect', {
   assert.ok(pl.json.pages.every(p => p.checks.insights));
 
   // 4. Select one page, then sync it
-  const sel = await call('/api/meta/select-pages', { method: 'POST', body: { pending, pageIds: ['p-1', 'p-2'] } });
-  assert.equal(sel.json.pages.length, 2);
-  const pageId = sel.json.pages.find(p => p.name === 'เพจทดสอบหนึ่ง').id;
+  const sel = await call('/api/meta/select-pages', { method: 'POST', body: { pending, pageIds: ['p-1'] } });
+  assert.equal(sel.json.pages.length, 1);
+  const pageId = sel.json.pages[0].id;
   const [tok] = await sql`select token_ciphertext from page_tokens where page_id=${pageId}`;
   assert.ok(!tok.token_ciphertext.toString('utf8').includes('ptoken'), 'token stored encrypted');
   const sync = await call('/api/sync/run', { method: 'POST', body: { pageId } });
@@ -174,8 +174,19 @@ test('Meta connect → select → sync → publish → revoke → disconnect', {
   assert.equal(boot.json.posts.length, 4);
   assert.ok(!JSON.stringify(boot.json).includes('ptoken'));
 
-  // 6. Selecting pages needs a logged-in user
-  assert.equal((await call(`/api/meta/pending/${pending}`, { jar: false })).r.status, 401);
+  // 6. Invite link: connect without a login
+  const inv = await call('/api/meta/invites', { method: 'POST', body: {} });
+  const it = new URL(inv.json.url).searchParams.get('i');
+  const ic = await call(`/api/meta/connect?invite=${it}`, { jar: false });
+  assert.equal(ic.r.status, 302);
+  const st2 = new URL(ic.r.headers.get('location')).searchParams.get('state');
+  const cb2 = await call(`/api/meta/callback?code=x&state=${st2}`, { headers: { cookie: cookieOf(ic.set, 'pm_oauth') }, jar: false });
+  const l2 = cb2.r.headers.get('location');
+  assert.match(l2, /^\/connect\.html\?pending=.*&i=/);
+  const p2 = new URLSearchParams(l2.split('?')[1]).get('pending');
+  assert.equal((await call(`/api/meta/pending/${p2}`, { jar: false })).r.status, 403, 'pending needs the invite token');
+  const sel2 = await call('/api/meta/select-pages', { method: 'POST', jar: false, body: { pending: p2, invite: it, pageIds: ['p-2'] } });
+  assert.equal(sel2.json.pages[0].name, 'เพจทดสอบสอง');
 
   // 7. Cron endpoint syncs due pages; requires the secret
   assert.equal((await call('/api/cron/sync', { jar: false })).r.status, 401);

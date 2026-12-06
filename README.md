@@ -102,22 +102,17 @@ GitHub repo → Settings → Secrets and variables → Actions → New repositor
 
 Workflow อยู่ที่ `.github/workflows/sync.yml` (กด Run workflow เพื่อทดสอบได้) · ถ้าใช้ Vercel Pro เปลี่ยน schedule ใน `vercel.json` เป็น `0 * * * *` แทนได้
 
-## 6. การเชื่อมต่อเพจ
+## 6. การเชื่อมต่อเพจ 3 แบบ
 
-ใช้ **บัญชี Facebook บัญชีเดียวที่เป็นแอดมินของทุกเพจ** (รวมเพจของพนักงาน) กด **Connect Facebook** ครั้งเดียว แล้วเลือกเพจทั้งหมด
-
-1. ให้เจ้าของแต่ละเพจเพิ่มบัญชีนี้เป็นผู้ดูแล: เพจ → Settings → **Page setup / Page access** → Add New → เลือกบัญชี → ให้สิทธิ์ **Full control** (อย่างน้อยต้องมีสิทธิ์สร้างคอนเทนต์และดู Insights) → บัญชีนั้นกดยอมรับคำเชิญใน Facebook
-2. ระหว่างที่แอปยังไม่ Live ต้องเพิ่มบัญชีนี้เป็น Tester หรือ Admin ใน App roles ของแอป Meta
-3. ในเว็บ: การเชื่อมต่อ Facebook → **Connect Facebook** → ในหน้าของ Facebook เลือก **เพจทั้งหมดในปัจจุบันและในอนาคต** (ถ้ามีตัวเลือก) และอนุญาตทุกสิทธิ์ → กลับมาเลือกเพจ → ยืนยัน
-4. **เพจที่เพิ่มทีหลัง:** ให้บัญชีเดิมเป็นแอดมินเพจใหม่ แล้วกด Connect Facebook อีกครั้ง (ถ้า Facebook ขึ้นว่าเคยอนุญาตแล้ว กด "แก้ไขการตั้งค่า" แล้วติ๊กเพจใหม่) เพจเดิมจะขึ้นว่า "มีในระบบแล้ว"
-
-| แบบ | ยอดวิว | ตั้งเวลาโพสต์ | วิธีเพิ่ม |
+| แบบ | เหมาะกับ | ยอดวิว | วิธี |
 |---|---|---|---|
-| **Authorized** (เชื่อมผ่านบัญชีแอดมิน) | ✅ | ✅ | Connect Facebook |
-| **Public** (เพจภายนอก) | ❌ | ❌ | จัดการเพจ → เพิ่มเพจ → Add Public Page (ต้องได้ Page Public Content Access จาก Meta ก่อนจึงจะซิงก์โพสต์ได้) |
+| **Authorized (Connect Facebook)** | เพจที่เราเป็นแอดมิน | ✅ | หน้า "การเชื่อมต่อ Facebook" → Connect Facebook |
+| **ลิงก์เชิญ (Invite)** | เพจของพนักงาน | ✅ | กด "สร้างลิงก์ให้เจ้าของเพจกดเชื่อม" → ส่งลิงก์ → พนักงานกดเชื่อมด้วย Facebook ของตัวเอง (ไม่ต้องมีบัญชีเว็บ) |
+| **Public** | เพจภายนอก/คู่แข่ง | ❌ ไม่รองรับ | จัดการเพจ → เพิ่มเพจ → Add Public Page (ต้องได้ **Page Public Content Access** จาก Meta ก่อนจึงจะซิงก์โพสต์ได้) |
 
-Token ไม่ผูกกับคนที่เข้ามาดู ถ้า Token หลุด (บัญชีแอดมินเปลี่ยนรหัสผ่าน, ถูกถอดจากเพจ, Checkpoint) เพจจะขึ้น **ซิงก์ล้มเหลว** ให้บัญชีนั้นกด **Reconnect** ครั้งเดียว ข้อมูลเดิมไม่หาย
-**คำแนะนำ:** ใช้บัญชีที่มั่นคง ไม่เปลี่ยนรหัสผ่านบ่อย และเปิดยืนยันตัวตน 2 ชั้น เพราะทุกเพจขึ้นกับบัญชีนี้บัญชีเดียว
+ทางที่เสถียรที่สุดสำหรับเพจในบริษัท: เพิ่มเพจเข้า **Meta Business Suite** ของบริษัท แล้วให้แอดมินของ Business กด Connect ครั้งเดียว
+
+Token ไม่ผูกกับคนที่เข้ามาดู ถ้า Token หลุด (เปลี่ยนรหัสผ่าน, ถอนสิทธิ์, Checkpoint) เพจจะขึ้น **ซิงก์ล้มเหลว** และแจ้งเตือนในกระดิ่ง ให้แอดมินคนนั้นกด **Reconnect** ครั้งเดียว ข้อมูลเดิมไม่หาย
 
 ### 6.1 ตั้งเวลาโพสต์
 
@@ -146,7 +141,7 @@ npm run dev               # http://localhost:3000
 npm run seed:demo:remove  # ลบข้อมูลตัวอย่างก่อนใช้งานจริง (ข้อมูลจริงไม่ถูกแตะ)
 ```
 
-ทดสอบ flow ของ Meta ทั้งหมด (connect → เลือกเพจ → sync → โพสต์/ตั้งเวลา → token หลุด → disconnect) กับ Graph API จำลอง:
+ทดสอบ flow ของ Meta ทั้งหมด (connect → เลือกเพจ → sync → invite → token หลุด → disconnect) กับ Graph API จำลอง:
 
 ```bash
 TEST_DATABASE_URL=postgres://postgres@localhost:5432/pm_test npm test   # ⚠ ล้างฐานข้อมูลนี้ทุกครั้ง
@@ -161,8 +156,9 @@ server/meta.js          Graph API client (appsecret_proof, batch, pagination, me
 server/sync.js          ดึงเพจ/โพสต์/วิดีโอ/เมตริก → ฐานข้อมูล
 server/routes.js        Internal API ทั้งหมด (สเปก Part 6)
 server/publish.js       โพสต์/ตั้งเวลาโพสต์ไป Meta, ยกเลิก, ตรวจสถานะ
-db/schema.sql           12 ตารางตามสเปก Part 7 + scheduled_posts, scheduled_post_logs, pending_connections
+db/schema.sql           12 ตารางตามสเปก Part 7 + connect_invites, pending_connections
 public/index.html       แอปหลัก
+public/connect.html     หน้าลิงก์เชิญสำหรับเจ้าของเพจ
 public/app.css          Design tokens + components (สเปก Part 1)
 public/js/components.js Shared components 20 ตัว (AppSidebar, KPIStatCard, DataTable, ...)
 public/js/screens.js    Screen 00–08
@@ -174,12 +170,12 @@ test/                   integration test กับ Graph API จำลอง
 
 ## 9. Internal API
 
-ทุก endpoint (ยกเว้น login, OAuth callback และ cron) ต้องมี session cookie
+ทุก endpoint (ยกเว้น login, OAuth callback, ลิงก์เชิญ และ cron) ต้องมี session cookie
 
 | กลุ่ม | Endpoint |
 |---|---|
 | Auth | `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/session` |
-| Meta | `GET /api/meta/connect` · `GET /api/meta/callback` · `GET /api/meta/pending/:id` · `POST /api/meta/select-pages` · `GET /api/meta/connections` · `POST /api/meta/reconnect` · `POST /api/meta/connections/:id/disconnect` |
+| Meta | `GET /api/meta/connect` · `GET /api/meta/callback` · `GET /api/meta/pending/:id` · `POST /api/meta/select-pages` · `GET /api/meta/connections` · `POST /api/meta/reconnect` · `POST /api/meta/connections/:id/disconnect` · `POST /api/meta/invites` · `GET /api/meta/invite-check` |
 | Pages | `GET /api/pages` · `POST /api/pages/public/validate` · `POST /api/pages/public` · `GET /api/pages/:id` · `DELETE /api/pages/:id` · `POST /api/pages/:id/sync` |
 | Posts | `GET /api/posts` · `GET /api/posts/:id` · `GET /api/posts/:id/metrics` |
 | Videos | `GET /api/videos` · `GET /api/videos/:id` |

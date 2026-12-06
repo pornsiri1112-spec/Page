@@ -106,19 +106,28 @@ on('GET', '/api/bootstrap', async (req, res) => {
 });
 
 /* ===================== Meta connection ===================== */
-on('GET', '/api/meta/connect', async (req, res) => {
-  const user = await requireUser(req);
+async function inviteFromToken(token) {
+  if (!token) return null;
+  const [i] = await db()`select * from connect_invites where token_hash=${sha256(token)} and expires_at > now()`;
+  if (!i) throw new HttpError(403, 'ลิงก์เชิญหมดอายุหรือไม่ถูกต้อง', 'INVITE_INVALID');
+  return i;
+}
+on('GET', '/api/meta/connect', async (req, res, { query }) => {
+  const invite = await inviteFromToken(query.invite);
+  const user = invite ? null : await requireUser(req);
   requireEnv('META_APP_ID', 'META_APP_SECRET', 'APP_URL');
   const state = randomToken(18);
-  setCookie(res, 'pm_oauth', await signJwt({ typ: 'oauth', state, uid: user.id }, 600), { maxAge: 600 });
+  setCookie(res, 'pm_oauth', await signJwt({ typ: 'oauth', state, invite: query.invite || null, uid: user?.id || null }, 600), { maxAge: 600 });
   redirect(res, authUrl(state));
 });
 on('GET', '/api/meta/callback', async (req, res, { query }) => {
   const st = await verifyJwt(cookies(req).pm_oauth || '');
   setCookie(res, 'pm_oauth', '', { maxAge: 0 });
-  const back = params => redirect(res, `/#connection?${new URLSearchParams(params)}`);
-  if (!st || st.typ !== 'oauth' || st.state !== query.state) return back({ error: 'การยืนยัน OAuth state ไม่ผ่าน กรุณาลองใหม่' });
-  if (query.error) return back({ error: query.error_description || 'ยกเลิกการอนุญาต' });
+  const back = (params, invite) => redirect(res, invite ? `/connect.html?${new URLSearchParams({ ...params, i: invite })}` : `/#connection?${new URLSearchParams(params)}`);
+  if (!st || st.typ !== 'oauth' || st.state !== query.state) return back({ error: 'การยืนยัน OAuth state ไม่ผ่าน กรุณาลองใหม่' }, st?.invite);
+  if (query.error) return back({ error: query.error_description || 'ยกเลิกการอนุญาต' }, st.invite);
+  const invite = await inviteFromToken(st.invite).catch(() => null);
+  if (st.invite && !invite) return back({ error: 'ลิงก์เชิญหมดอายุ' }, st.invite);
   try {
     const userToken = await exchangeCode(query.code);
     const [me, dbg] = await Promise.all([graph('/me', { fields: 'id,name' }, userToken), debugToken(userToken)]);
@@ -143,12 +152,12 @@ on('GET', '/api/meta/callback', async (req, res, { query }) => {
     }
     const payload = { scopes: dbg.scopes, pages: accounts.map(a => ({ id: a.id, name: a.name, token: a.access_token, tasks: a.tasks || [], category: a.category,
       picture: a.picture?.data?.url, followers: a.followers_count ?? a.fan_count ?? null, link: a.link })) };
-    const [pend] = await sql`insert into pending_connections (meta_connection_id, user_id, payload_ciphertext, expires_at)
-      values (${conn.id}, ${st.uid}, ${encrypt(JSON.stringify(payload))}, now() + interval '30 minutes') returning id`;
-    return back({ pending: pend.id, refreshed: existing.length });
+    const [pend] = await sql`insert into pending_connections (meta_connection_id, invite_id, user_id, payload_ciphertext, expires_at)
+      values (${conn.id}, ${invite?.id || null}, ${st.uid}, ${encrypt(JSON.stringify(payload))}, now() + interval '30 minutes') returning id`;
+    return back({ pending: pend.id, refreshed: existing.length }, st.invite);
   } catch (e) {
     console.error('Meta callback failed', e);
-    return back({ error: e instanceof MetaError ? `Meta ตอบกลับว่า: ${e.message}` : 'เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่' });
+    return back({ error: e instanceof MetaError ? `Meta ตอบกลับว่า: ${e.message}` : 'เชื่อมต่อไม่สำเร็จ กรุณาลองใหม่' }, st.invite);
   }
 });
 async function saveToken(pageId, connId, token) {
@@ -159,14 +168,16 @@ async function saveToken(pageId, connId, token) {
     on conflict (page_id) do update set meta_connection_id=excluded.meta_connection_id, token_ciphertext=excluded.token_ciphertext, status='VALID',
       expires_at=excluded.expires_at, data_access_expires_at=excluded.data_access_expires_at, last_checked_at=now()`;
 }
-async function loadPending(req, id) {
-  await requireUser(req);
-  const [p] = await db()`select * from pending_connections where id=${uuid(id)} and expires_at > now()`;
+async function loadPending(req, id, inviteToken) {
+  const sql = db();
+  const [p] = await sql`select * from pending_connections where id=${uuid(id)} and expires_at > now()`;
   if (!p) throw new HttpError(404, 'รายการรอเลือกเพจหมดอายุแล้ว กรุณากด Connect Facebook ใหม่', 'PENDING_EXPIRED');
+  if (p.invite_id) { const i = await inviteFromToken(inviteToken); if (!i || i.id !== p.invite_id) throw new HttpError(403, 'ไม่มีสิทธิ์เข้าถึงรายการนี้', 'FORBIDDEN'); }
+  else await requireUser(req);
   return { row: p, data: JSON.parse(decrypt(p.payload_ciphertext)) };
 }
-on('GET', '/api/meta/pending/:id', async (req, res, { params }) => {
-  const { data } = await loadPending(req, params.id);
+on('GET', '/api/meta/pending/:id', async (req, res, { params, query }) => {
+  const { data } = await loadPending(req, params.id, query.invite);
   const have = new Set((await db()`select meta_page_id from facebook_pages p join page_sources s on s.page_id=p.id and s.source_type='AUTHORIZED'`).map(r => r.meta_page_id));
   const insights = data.scopes.includes('read_insights');
   json(res, 200, { scopes: data.scopes, missingScopes: SCOPES.filter(s => !data.scopes.includes(s)), pages: data.pages.map(p => ({
@@ -175,13 +186,13 @@ on('GET', '/api/meta/pending/:id', async (req, res, { params }) => {
 });
 on('POST', '/api/meta/select-pages', async (req, res) => {
   const body = await readBody(req);
-  const { row, data } = await loadPending(req, body.pending);
+  const { row, data } = await loadPending(req, body.pending, body.invite);
   const ids = new Set(body.pageIds || []);
   if (!ids.size) throw new HttpError(400, 'กรุณาเลือกอย่างน้อย 1 เพจ');
-  const sql = db(), user = await requireUser(req), created = [];
+  const sql = db(), user = await getUser(req), created = [];
   for (const a of data.pages.filter(p => ids.has(p.id))) {
     const [pg] = await sql`insert into facebook_pages (meta_page_id, name, page_url, avatar_url, category, followers_count, status, added_by)
-      values (${a.id}, ${a.name}, ${a.link || null}, ${a.picture || null}, ${a.category || null}, ${a.followers}, 'CONNECTED', ${user.id})
+      values (${a.id}, ${a.name}, ${a.link || null}, ${a.picture || null}, ${a.category || null}, ${a.followers}, 'CONNECTED', ${user?.id || null})
       on conflict (meta_page_id) do update set name=excluded.name, status='CONNECTED', last_sync_error=null returning id, name`;
     await sql`insert into page_sources (page_id, source_type, meta_connection_id, page_tasks, has_insights, can_publish)
       values (${pg.id}, 'AUTHORIZED', ${row.meta_connection_id}, ${a.tasks}, ${data.scopes.includes('read_insights')}, ${canPublish(data.scopes, a.tasks)})
@@ -191,6 +202,7 @@ on('POST', '/api/meta/select-pages', async (req, res) => {
     created.push(pg);
   }
   await sql`delete from pending_connections where id=${row.id}`;
+  if (row.invite_id) await sql`update connect_invites set used_count=used_count+1 where id=${row.invite_id}`;
   json(res, 200, { pages: created });
 });
 on('GET', '/api/meta/connections', async (req, res) => {
@@ -222,6 +234,19 @@ on('POST', '/api/meta/connections/:id/disconnect', async (req, res, { params }) 
   }
   json(res, 200, { ok: true, pages: pages.length });
 });
+on('POST', '/api/meta/invites', async (req, res) => {
+  const user = await requireUser(req);
+  const { label = null, days = 7 } = await readBody(req);
+  const token = randomToken(24);
+  const [i] = await db()`insert into connect_invites (token_hash, label, created_by, expires_at)
+    values (${sha256(token)}, ${label}, ${user.id}, now() + make_interval(days => ${Math.min(30, Math.max(1, +days || 7))})) returning expires_at`;
+  json(res, 200, { url: `${env.APP_URL || ''}/connect.html?i=${token}`, expires_at: i.expires_at });
+});
+on('GET', '/api/meta/invite-check', async (req, res, { query }) => {
+  const i = await inviteFromToken(query.i);
+  json(res, 200, { ok: true, label: i.label, expires_at: i.expires_at });
+});
+
 /* ===================== Pages ===================== */
 const parsePageInput = input => {
   const v = String(input || '').trim();

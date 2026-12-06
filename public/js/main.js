@@ -95,6 +95,10 @@ async function syncOne(p, { silent } = {}) {
   return r;
 }
 const calInput = d => ({ d: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, tm: hm(d) });
+async function copyText(text, inputId) {
+  try { await navigator.clipboard.writeText(text); toast('คัดลอกแล้ว', 'success'); }
+  catch { const el = document.getElementById(inputId); el?.select(); toast('เลือกข้อความแล้ว กด Ctrl/Cmd+C เพื่อคัดลอก'); }
+}
 
 /* ---------- composer: uploads ---------- */
 const MEDIA_OK = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm'];
@@ -295,6 +299,13 @@ const A = {
       toast(`เชื่อมต่อ ${pages.length} เพจสำเร็จ`, 'success');
     } catch (e) { w.busy = false; w.err = e.message; render(); }
   },
+  makeInvite: async () => {
+    S.modal = { kind: 'invite' }; render();
+    try { const r = await api('/api/meta/invites', { method: 'POST', body: { days: 7 } }); if (S.modal?.kind === 'invite') Object.assign(S.modal, { url: r.url.startsWith('http') ? r.url : location.origin + r.url, expires: r.expires_at }); }
+    catch (e) { S.modal = null; toast(e.message, 'error'); }
+    render();
+  },
+  copyInvite: () => copyText(S.modal.url, 'inv-url'),
   connSync: async a => { const ps = D.pages.filter(p => p.conn === a && p.status !== 'DISCONNECTED'); for (const p of ps) await syncOne(p); await load({ quiet: true }); },
   connReconnect: a => { const c = D.conns.find(x => x.id === a); confirmDialog('Reconnect ' + c.name, 'ระบบจะพาไปหน้าอนุญาตของ Meta ให้เจ้าของบัญชีนี้ล็อกอินและยืนยัน เพื่อต่ออายุ Token ของทุกเพจภายใต้บัญชี', 'ไปที่ Meta', () => { location.href = '/api/meta/connect'; }, false); },
   connDisconnect: a => {
