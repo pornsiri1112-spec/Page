@@ -261,3 +261,10 @@ a{color:var(--pri)}
 .ev.spv.st-FAILED{text-decoration:line-through;color:var(--bad)}
 .ev.spv.st-PUBLISHED{opacity:.85}
 @media(max-width:760px){.cmp{grid-template-columns:minmax(0,1fr)}.cmp-prev{position:static}.cal .ev.spv{font-size:0;gap:0}.cal .ev.spv .ic{display:none}.wk .ev.spv{font-size:11px}}
+/* Employees & page assignment */
+.asg{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:2px 10px 2px 2px;font-size:13px;cursor:pointer;max-width:190px;white-space:nowrap;color:var(--t1)}
+.asg span{overflow:hidden;text-overflow:ellipsis}
+.asg.none{padding:3px 10px;border-style:dashed;color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,transparent)}
+.asg:hover{border-color:var(--pri)}
+.asg-list{max-height:280px;overflow:auto;padding:0 4px 4px 0;margin-top:4px}
+.asg-list .pick{padding:8px 10px;margin-top:6px}

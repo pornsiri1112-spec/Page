@@ -65,7 +65,7 @@ on('GET', '/api/auth/session', async (req, res) => {
 on('GET', '/api/bootstrap', async (req, res) => {
   const user = await requireUser(req);
   const sql = db();
-  const [pages, metrics, posts, jobs, conns, cal, sched, areqs] = await Promise.all([
+  const [pages, metrics, posts, jobs, conns, cal, sched, areqs, emps, asg] = await Promise.all([
     sql`select p.id, p.meta_page_id, p.name, p.page_url, p.avatar_url, p.category, p.followers_count::float8 as followers_count, p.status, p.last_synced_at, p.last_sync_error,
           p.is_demo, p.added_at, s.source_type, s.meta_connection_id, s.has_insights, s.can_publish, t.status as token_status, t.data_access_expires_at, t.expires_at as token_expires_at
         from facebook_pages p
@@ -102,8 +102,11 @@ on('GET', '/api/bootstrap', async (req, res) => {
         where coalesce(sp.scheduled_at, sp.created_at) > now() - interval '180 days' order by coalesce(sp.scheduled_at, sp.created_at)`,
     sql`select a.*, u.display_name as reviewed_by_name, i.expires_at as invite_expires_at from access_requests a
         left join users u on u.id=a.reviewed_by left join connect_invites i on i.id=a.invite_id order by (a.status='PENDING') desc, a.created_at desc limit 200`,
+    sql`select * from employees order by code`,
+    asgRows(sql, sql``),
   ]);
-  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched, accessRequests: areqs.map(r => reqView(r, true)), requestFormUrl: `${env.APP_URL || ''}/request.html`, metaAppId: env.META_APP_ID || null,
+  json(res, 200, { user, today: localDate(), now: new Date(), demo: pages.some(p => p.is_demo), pages, metrics, posts, jobs, connections: conns, calendar: cal, scheduled: sched, accessRequests: areqs.map(r => reqView(r, true)),
+    employees: emps.map(empView), assignments: asg, requestFormUrl: `${env.APP_URL || ''}/request.html`, metaAppId: env.META_APP_ID || null,
     media: mediaMode(), schedule: { minMinutes: MIN_MINUTES, maxDays: maxDays() },
     metaConfigured: !!(env.META_APP_ID && env.META_APP_SECRET && env.APP_URL),
     metaMissing: ['META_APP_ID', 'META_APP_SECRET', 'APP_URL'].filter(k => !env[k]), redirectUri: env.APP_URL ? `${env.APP_URL}/api/meta/callback` : null });
@@ -349,7 +352,9 @@ const parsePageInput = input => {
 };
 on('GET', '/api/pages', async (req, res) => {
   await requireUser(req);
-  json(res, 200, { pages: await db()`select p.*, s.source_type from facebook_pages p left join lateral (select source_type from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true order by p.name` });
+  json(res, 200, { pages: await db()`select p.*, s.source_type, e.id as assignee_id, e.code::text as assignee_code, e.name as assignee_name, a.start_date::text as assigned_since
+    from facebook_pages p left join lateral (select source_type from page_sources where page_id=p.id order by (source_type='AUTHORIZED') desc limit 1) s on true
+    left join page_assignments a on a.page_id=p.id and a.end_date is null left join employees e on e.id=a.employee_id order by p.name` });
 });
 on('POST', '/api/pages/public/validate', async (req, res) => {
   await requireUser(req);
@@ -399,6 +404,130 @@ on('DELETE', '/api/pages/:id', async (req, res, { params }) => {
 on('POST', '/api/pages/:id/sync', async (req, res, { params }) => {
   const user = await requireUser(req);
   json(res, 200, await syncPage(uuid(params.id), { jobType: 'MANUAL_SYNC', userId: user.id }));
+});
+
+/* ===================== Employees & page assignment ===================== */
+// Employees are names the company manages itself (no Facebook account). A page has one main person
+// responsible at a time. A change closes the current assignment and opens a new one from start_date,
+// so results before that date stay credited to the previous person.
+const TM_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+const thDate = s => { const [y, m, d] = s.split('-').map(Number); return `${d} ${TM_SHORT[m - 1]} ${y + 543}`; };
+const ymd = s => {
+  const v = String(s || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || new Date(v + 'T00:00:00Z').toISOString().slice(0, 10) !== v) throw new HttpError(400, 'วันที่ไม่ถูกต้อง');
+  return v;
+};
+const empView = e => ({ id: e.id, code: String(e.code), name: e.name, note: e.note, active: e.active, is_demo: e.is_demo, created_at: e.created_at, deactivated_at: e.deactivated_at });
+function empInput(b) {
+  const name = String(b.name || '').trim().slice(0, 120), code = String(b.code || '').trim().slice(0, 40);
+  if (!name) throw new HttpError(400, 'กรุณาใส่ชื่อพนักงาน');
+  if (code && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(code)) throw new HttpError(400, 'รหัสพนักงานใช้ได้เฉพาะตัวอักษรภาษาอังกฤษ ตัวเลข และ - _ .');
+  return { name, code, note: String(b.note || '').trim().slice(0, 300) || null };
+}
+// Works inside a transaction: a taken code returns no row instead of raising.
+async function createEmployee(sql, b, userId) {
+  const v = empInput(b);
+  for (let i = 0; i < 5; i++) {
+    const code = v.code || 'EMP-' + String((await sql`select coalesce(max(substring(code::text from '^EMP-(\\d+)$')::int), 0) + 1 as n from employees where code::text ~ '^EMP-\\d+$'`)[0].n + i).padStart(3, '0');
+    const [e] = await sql`insert into employees (code, name, note, created_by) values (${code}, ${v.name}, ${v.note}, ${userId}) on conflict (code) do nothing returning *`;
+    if (e) return e;
+    if (v.code) throw new HttpError(409, `รหัสพนักงาน ${v.code} มีอยู่แล้ว`, 'DUPLICATE');
+  }
+  throw new HttpError(409, 'สร้างรหัสพนักงานอัตโนมัติไม่สำเร็จ กรุณาใส่รหัสเอง');
+}
+const loadEmp = async (sql, id) => { const [e] = await sql`select * from employees where id=${uuid(id)}`; if (!e) throw new HttpError(404, 'ไม่พบพนักงาน'); return e; };
+const asgRows = (sql, where) => sql`select a.id, a.page_id, p.name as page_name, a.employee_id, e.code::text as employee_code, e.name as employee_name,
+    a.start_date::text as start_date, a.end_date::text as end_date, a.note, a.created_at, a.ended_at,
+    u.display_name as assigned_by_name, u2.display_name as ended_by_name
+  from page_assignments a join facebook_pages p on p.id=a.page_id join employees e on e.id=a.employee_id
+    left join users u on u.id=a.assigned_by left join users u2 on u2.id=a.ended_by
+  ${where} order by a.page_id, a.start_date, a.created_at`;
+
+on('GET', '/api/employees', async (req, res) => {
+  await requireUser(req);
+  const rows = await db()`select e.*, (select count(*)::int from page_assignments a where a.employee_id=e.id and a.end_date is null) as current_pages
+    from employees e order by e.active desc, e.code`;
+  json(res, 200, { employees: rows.map(e => ({ ...empView(e), current_pages: e.current_pages })) });
+});
+on('POST', '/api/employees', async (req, res) => {
+  const user = await requireUser(req);
+  json(res, 201, { employee: empView(await createEmployee(db(), await readBody(req), user.id)) });
+});
+on('PUT', '/api/employees/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  const v = empInput(await readBody(req)), sql = db(), e = await loadEmp(sql, params.id);
+  if (!v.code) throw new HttpError(400, 'กรุณาใส่รหัสพนักงาน');
+  const [dup] = await sql`select 1 from employees where code=${v.code} and id<>${e.id}`;
+  if (dup) throw new HttpError(409, `รหัสพนักงาน ${v.code} มีอยู่แล้ว`, 'DUPLICATE');
+  const [u] = await sql`update employees set code=${v.code}, name=${v.name}, note=${v.note}, updated_at=now() where id=${e.id} returning *`;
+  json(res, 200, { employee: empView(u) });
+});
+// Pages the employee still looks after become Unassigned from today; their past results stay with them.
+on('POST', '/api/employees/:id/deactivate', async (req, res, { params }) => {
+  const user = await requireUser(req), today = localDate();
+  const out = await db().begin(async sql => {
+    const e = await loadEmp(sql, params.id);
+    const ended = await sql`update page_assignments set end_date=greatest(start_date, ${today}::date), ended_by=${user.id}, ended_at=now()
+      where employee_id=${e.id} and end_date is null returning page_id`;
+    await sql`update employees set active=false, deactivated_at=now(), updated_at=now() where id=${e.id}`;
+    return { unassigned: ended.length };
+  });
+  json(res, 200, { ok: true, ...out });
+});
+on('POST', '/api/employees/:id/activate', async (req, res, { params }) => {
+  await requireUser(req);
+  const sql = db(), e = await loadEmp(sql, params.id);
+  await sql`update employees set active=true, deactivated_at=null, updated_at=now() where id=${e.id}`;
+  json(res, 200, { ok: true });
+});
+// Only for names added by mistake: anyone with assignment history is kept (deactivate instead).
+on('DELETE', '/api/employees/:id', async (req, res, { params }) => {
+  await requireUser(req);
+  const sql = db(), e = await loadEmp(sql, params.id);
+  const [used] = await sql`select 1 from page_assignments where employee_id=${e.id} limit 1`;
+  if (used) throw new HttpError(409, `${e.name} มีประวัติการดูแลเพจแล้ว ลบไม่ได้ ใช้ "ปิดใช้งาน" แทนเพื่อเก็บผลงานย้อนหลัง`, 'HAS_HISTORY');
+  await sql`delete from employees where id=${e.id}`;
+  json(res, 200, { ok: true });
+});
+on('GET', '/api/assignments', async (req, res, { query }) => {
+  await requireUser(req);
+  const sql = db();
+  const where = query.page ? sql`where a.page_id=${uuid(query.page)}` : query.employee ? sql`where a.employee_id=${uuid(query.employee)}` : sql``;
+  json(res, 200, { items: await asgRows(sql, where) });
+});
+// Set, change or clear (employee_id null) the person responsible for pages from start_date (default today).
+// new_employee {name, code?} creates the employee in the same step. All pages succeed or none do.
+on('POST', '/api/assignments', async (req, res) => {
+  const user = await requireUser(req), b = await readBody(req), today = localDate();
+  const pageIds = [...new Set(Array.isArray(b.page_ids) ? b.page_ids : [])].map(uuid);
+  if (!pageIds.length) throw new HttpError(400, 'กรุณาเลือกอย่างน้อย 1 เพจ');
+  if (pageIds.length > 500) throw new HttpError(400, 'เลือกได้ครั้งละไม่เกิน 500 เพจ');
+  const start = b.start_date ? ymd(b.start_date) : today;
+  if (start > today) throw new HttpError(400, 'วันที่เริ่มดูแลต้องไม่เกินวันนี้');
+  const note = String(b.note || '').trim().slice(0, 300) || null;
+  const out = await db().begin(async sql => {
+    let emp = null;
+    if (b.new_employee) emp = await createEmployee(sql, b.new_employee, user.id);
+    else if (b.employee_id) {
+      emp = await loadEmp(sql, b.employee_id);
+      if (!emp.active) throw new HttpError(409, `${emp.name} ถูกปิดใช้งานอยู่ เปิดใช้งานก่อนจึงจะกำหนดเพจได้`, 'INACTIVE');
+    }
+    const pages = await sql`select id, name from facebook_pages where id = any(${pageIds}) order by name for update`;
+    if (pages.length !== pageIds.length) throw new HttpError(404, 'ไม่พบบางเพจ อาจถูกลบไปแล้ว');
+    const results = [];
+    for (const p of pages) {
+      const [cur] = await sql`select id, employee_id, start_date::text as start_date from page_assignments where page_id=${p.id} and end_date is null`;
+      if ((cur && emp && cur.employee_id === emp.id) || (!cur && !emp)) { results.push({ page_id: p.id, changed: false }); continue; }
+      const [{ last }] = await sql`select max(end_date)::text as last from page_assignments where page_id=${p.id} and end_date is not null`;
+      const min = cur ? cur.start_date : last;
+      if (min && start < min) throw new HttpError(400, `${p.name}: วันที่เริ่มต้องไม่ก่อน ${thDate(min)} เพราะช่วงก่อนหน้านั้นมีผู้รับผิดชอบบันทึกไว้แล้ว`, 'DATE_OVERLAP');
+      if (cur) await sql`update page_assignments set end_date=${start}, ended_by=${user.id}, ended_at=now() where id=${cur.id}`;
+      if (emp) await sql`insert into page_assignments (page_id, employee_id, start_date, note, assigned_by) values (${p.id}, ${emp.id}, ${start}, ${note}, ${user.id})`;
+      results.push({ page_id: p.id, changed: true });
+    }
+    return { employee: emp && empView(emp), start_date: start, results };
+  });
+  json(res, 200, out);
 });
 
 /* ===================== Posts & videos ===================== */

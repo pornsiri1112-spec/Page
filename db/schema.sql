@@ -300,3 +300,39 @@ CREATE TABLE IF NOT EXISTS access_requests (
   created_at               timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS access_requests_status_idx ON access_requests (status, created_at DESC);
+
+-- ===================== Employees & page assignment (v1.4) =====================
+-- Employees are names the company manages itself (not linked to Facebook accounts).
+-- A page has at most one main person responsible at a time. Every change is kept, and reports
+-- credit each day's results to whoever was responsible for the page on that day.
+CREATE TABLE IF NOT EXISTS employees (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code            citext NOT NULL UNIQUE,      -- Employee ID used across the system, e.g. EMP-001
+  name            text NOT NULL,
+  note            text,
+  active          boolean NOT NULL DEFAULT true,  -- inactive: kept in history and reports, cannot take new pages
+  is_demo         boolean NOT NULL DEFAULT false, -- added by npm run seed:demo
+  created_by      uuid REFERENCES users(id) ON DELETE SET NULL,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  deactivated_at  timestamptz
+);
+
+-- start_date is the first day credited to the employee; end_date is the first day NOT credited
+-- (so A → B on 15 Nov closes A with end_date 15 Nov and opens B with start_date 15 Nov).
+CREATE TABLE IF NOT EXISTS page_assignments (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  page_id      uuid NOT NULL REFERENCES facebook_pages(id) ON DELETE CASCADE,
+  employee_id  uuid NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
+  start_date   date NOT NULL,
+  end_date     date,                            -- NULL = currently responsible
+  note         text,
+  assigned_by  uuid REFERENCES users(id) ON DELETE SET NULL,
+  ended_by     uuid REFERENCES users(id) ON DELETE SET NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  ended_at     timestamptz,
+  CONSTRAINT page_assignments_dates CHECK (end_date IS NULL OR end_date >= start_date)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS page_assignments_one_current ON page_assignments (page_id) WHERE end_date IS NULL;
+CREATE INDEX IF NOT EXISTS page_assignments_page_idx ON page_assignments (page_id, start_date);
+CREATE INDEX IF NOT EXISTS page_assignments_employee_idx ON page_assignments (employee_id, start_date);

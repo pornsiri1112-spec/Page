@@ -7,9 +7,12 @@ import { db, encrypt, env } from '../server/core.js';
 
 const sql = db();
 const remove = async () => {
-  const r = await sql`delete from facebook_pages where is_demo returning id`;
+  const r = await sql`delete from facebook_pages where is_demo returning id`; // cascades the demo pages' assignments
   await sql`delete from meta_connections where meta_user_id like 'demo_%'`;
-  console.log(`ลบเพจตัวอย่าง ${r.length} เพจแล้ว`);
+  // Demo employees may also have been assigned to real pages by hand: those assignment rows go too.
+  await sql`delete from page_assignments where employee_id in (select id from employees where is_demo)`;
+  const e = await sql`delete from employees where is_demo returning id`;
+  console.log(`ลบเพจตัวอย่าง ${r.length} เพจ และพนักงานตัวอย่าง ${e.length} คนแล้ว`);
 };
 if (process.argv.includes('--remove')) { await remove(); await sql.end(); process.exit(0); }
 await remove();
@@ -131,5 +134,31 @@ spec.forEach(([d, status, kind, message], i) => {
     created_by: anyUser?.id || null, updated_by: anyUser?.id || null, submitted_at: new Date(Date.now() - 864e5 * 2), published_at: status === 'PUBLISHED' ? at : null });
 });
 if (pubPages.length) await sql`insert into scheduled_posts ${sql(sp)}`;
-console.log(`เพิ่มข้อมูลตัวอย่าง: ${PAGES.length} เพจ, ${nPosts} โพสต์, ${cal.length} รายการปฏิทิน, ${sp.length} โพสต์ตั้งเวลา`);
+
+// Employees & page assignment. start_date is the first credited day, end_date the first day no longer credited.
+const ago = n => iso(dayDate(DAYS - 1 - n)), first = iso(dayDate(0));
+const emps = await sql`insert into employees ${sql([
+  { code: 'DEMO-A', name: 'พนักงาน A', note: 'ข้อมูลตัวอย่าง', active: true, is_demo: true, created_by: anyUser?.id || null },
+  { code: 'DEMO-B', name: 'พนักงาน B', note: 'ข้อมูลตัวอย่าง', active: true, is_demo: true, created_by: anyUser?.id || null },
+  { code: 'DEMO-C', name: 'พนักงาน C', note: 'ข้อมูลตัวอย่าง', active: true, is_demo: true, created_by: anyUser?.id || null },
+  { code: 'DEMO-D', name: 'พนักงาน D', note: 'ข้อมูลตัวอย่าง · ลาออกแล้ว', active: false, is_demo: true, created_by: anyUser?.id || null, deactivated_at: new Date(Date.now() - 40 * 864e5) },
+])} returning id, code`;
+const E = Object.fromEntries(emps.map(e => [String(e.code).slice(-1), e.id]));
+const byName = Object.fromEntries((await sql`select id, name from facebook_pages where is_demo`).map(p => [p.name, p.id]));
+const plan = [ // page, [employee, start, end]...   (a page missing here, or whose last row has an end, is unassigned)
+  ['ครัวบ้านสวน', ['A', first]],
+  ['เที่ยวไทยไปกับเรา', ['D', first, ago(40)], ['B', ago(40)]],
+  ['น้องหมาแสนรู้', ['B', first, ago(75)], ['A', ago(75)]],
+  ['สมาร์ทโฮมไทย', ['C', first]],
+  ['ทีมขายภาคเหนือ (พนักงาน)', ['B', first]],
+  ['ทีมขายภาคอีสาน (พนักงาน)', ['C', first]],
+  ['ทีมขายภาคใต้ (พนักงาน)', ['A', first]],
+  ['ทีมขายกรุงเทพฯ (พนักงาน)', ['C', ago(60)]],
+  ['ทีมขายภาคกลาง (พนักงาน)', ['D', first, ago(40)]],
+  ['ทีมขายออนไลน์ (พนักงาน)', ['B', ago(10)]],
+];
+const asg = plan.flatMap(([page, ...rows]) => rows.map(([e, start, end]) => ({ page_id: byName[page], employee_id: E[e], start_date: start, end_date: end || null,
+  assigned_by: anyUser?.id || null, ended_by: end ? anyUser?.id || null : null, ended_at: end ? new Date(end + 'T09:00:00') : null })));
+await sql`insert into page_assignments ${sql(asg)}`;
+console.log(`เพิ่มข้อมูลตัวอย่าง: ${PAGES.length} เพจ, ${nPosts} โพสต์, ${cal.length} รายการปฏิทิน, ${sp.length} โพสต์ตั้งเวลา, ${emps.length} พนักงาน, ${asg.length} ช่วงการมอบหมาย`);
 await sql.end();

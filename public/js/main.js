@@ -6,9 +6,11 @@ import { S, D, ingest, pg, connOf, viewsAv, agg, growth } from './state.js';
 import { tst, sortRows, toast, ErrorState } from './components.js';
 import { resetCharts, drawCharts } from './charts.js';
 import { AppSidebar, AppHeader, scrLogin, scrDashboard, scrConnection, scrPages, scrPosts, scrVideos, scrAnalytics, scrCalendar, scrDetail, Modal, Drawer, postFilter, postCols } from './screens.js';
+import { scrEmployees, scrEmployee, quickDate, empMonth, empRows, perfCols, UNASSIGNED } from './employees.js';
+import { curAsg, empOf, assigneeOf, period, perfCmp, minStartFor } from './perf.js';
 
 const root = document.getElementById('root');
-const SCREENS = { dashboard: scrDashboard, connection: scrConnection, pages: scrPages, posts: scrPosts, videos: scrVideos, analytics: scrAnalytics, calendar: scrCalendar };
+const SCREENS = { dashboard: scrDashboard, connection: scrConnection, pages: scrPages, employees: scrEmployees, posts: scrPosts, videos: scrVideos, analytics: scrAnalytics, calendar: scrCalendar };
 
 /* ---------- render ---------- */
 function render() {
@@ -19,7 +21,7 @@ function render() {
   let main;
   try {
     if (S.loadErr && !D.pages.length) main = `<section class="card">${ErrorState({ t: 'โหลดข้อมูลไม่สำเร็จ', d: S.loadErr, retry: ['refresh', ''] })}</section>`;
-    else main = S.route.startsWith('page-') ? scrDetail(S.route.slice(5)) : (SCREENS[S.route] || scrDashboard)();
+    else main = S.route.startsWith('page-') ? scrDetail(S.route.slice(5)) : S.route.startsWith('emp-') ? scrEmployee(S.route.slice(4)) : (SCREENS[S.route] || scrDashboard)();
   } catch (err) {
     console.error(err);
     main = `<section class="card">${ErrorState({ t: 'เกิดข้อผิดพลาดในการแสดงผล', d: String(err.message || err), retry: ['refresh', ''] })}</section>`;
@@ -55,7 +57,7 @@ async function boot() {
 /* ---------- routing (#route?query) ---------- */
 function routeFromHash(initial) {
   const raw = location.hash.slice(1), [r, qs] = raw.split('?');
-  const ok = Object.prototype.hasOwnProperty.call(SCREENS, r) || r.startsWith('page-');
+  const ok = Object.prototype.hasOwnProperty.call(SCREENS, r) || r.startsWith('page-') || r.startsWith('emp-');
   S.route = ok ? r : 'dashboard';
   S.query = Object.fromEntries(new URLSearchParams(qs || ''));
   if (S.route === 'connection' && (S.query.pending || S.query.error)) handleOAuthReturn();
@@ -98,6 +100,35 @@ const calInput = d => ({ d: `${d.getFullYear()}-${String(d.getMonth() + 1).padSt
 async function copyText(text, inputId) {
   try { await navigator.clipboard.writeText(text); toast('คัดลอกแล้ว', 'success'); }
   catch { const el = document.getElementById(inputId); el?.select(); toast('เลือกข้อความแล้ว กด Ctrl/Cmd+C เพื่อคัดลอก'); }
+}
+
+/* ---------- employees & page assignment ---------- */
+function openAssign(pageIds, { multi = false, emp = '' } = {}) {
+  S.pop = null;
+  const ids = pageIds.filter(id => pg(id));
+  S.modal = { kind: 'assign', pages: new Set(ids), multi: multi || ids.length !== 1, emp: emp || '', newName: '', newCode: '', note: '', q: '', date: '' };
+  S.modal.date = quickDate('today', ids);
+  render();
+}
+// The start date may not fall before a period already recorded for any selected page.
+function clampAsgDate() { const m = S.modal, min = minStartFor([...m.pages]); if (min && m.date < min) m.date = min; }
+async function saveAssign() {
+  const m = S.modal, ids = [...m.pages];
+  m.err = '';
+  if (!ids.length) m.err = 'กรุณาเลือกอย่างน้อย 1 เพจ';
+  else if (!m.emp) m.err = 'กรุณาเลือกผู้รับผิดชอบ';
+  else if (m.emp === '__new' && !m.newName.trim()) m.err = 'กรุณาใส่ชื่อพนักงานใหม่';
+  else if (!m.date) m.err = 'กรุณาเลือกวันที่เริ่ม';
+  if (m.err) { render(); return; }
+  const body = { page_ids: ids, start_date: m.date, note: m.note, ...(m.emp === '__new' ? { new_employee: { name: m.newName, code: m.newCode } } : m.emp === '__none' ? { employee_id: null } : { employee_id: m.emp }) };
+  m.busy = true; render();
+  try {
+    const r = await api('/api/assignments', { method: 'POST', body });
+    const n = r.results.filter(x => x.changed).length;
+    S.modal = null;
+    toast(n ? (r.employee ? `กำหนด ${r.employee.name} เป็นผู้รับผิดชอบ ${n} เพจแล้ว` : `ยกเลิกผู้รับผิดชอบ ${n} เพจแล้ว`) : 'ไม่มีการเปลี่ยนแปลง (เป็นผู้รับผิดชอบอยู่แล้ว)', n ? 'success' : 'info');
+    await load({ quiet: true });
+  } catch (e) { m.busy = false; m.err = e.message; render(); }
 }
 
 /* ---------- composer: uploads ---------- */
@@ -267,9 +298,14 @@ const A = {
       const L = sortRows(postFilter(a === 'posts' ? 'po' : 'vi', a === 'videos'), postCols(), tst(a));
       downloadCsv(`${a}-${stamp}.csv`, ['post_id', 'page', 'source_type', 'type', 'published_at', 'message', 'views', 'views_availability', 'reactions', 'comments', 'shares', 'engagement_rate', 'url'],
         L.map(x => { const p = pg(x.page); return [x.ext, p.name, p.src, x.type, x.date.toISOString(), x.msg, x.views ?? '', x.views != null ? 'AVAILABLE' : viewsAv(p) !== 'AVAILABLE' ? viewsAv(p) : x.viewsAv, x.reactions ?? '', x.comments ?? '', x.shares ?? '', x.er == null ? '' : x.er.toFixed(4), x.link || ''] }));
+    } else if (a === 'employees') {
+      const per = period(empMonth()), rows = sortRows(empRows(per), perfCols(), tst('emp')), none = perfCmp(null, per), num = v => (v == null ? '' : Math.round(v));
+      const line = (code, name, status, r) => [code, name, status, per.key, per.days, r.pages, r.current, num(r.views), num(r.avgPage), num(r.avgPost), r.posts, num(r.followers), num(r.folChange), num(r.prev?.views), r.growth == null ? '' : r.growth.toFixed(4)];
+      downloadCsv(`employee-performance-${per.key}.csv`, ['employee_id', 'employee_name', 'status', 'month', 'days', 'pages', 'pages_now', 'views', 'avg_views_per_page', 'avg_views_per_post', 'posts', 'followers', 'follower_change', 'previous_period_views', 'views_growth'],
+        [...rows.map(r => line(r.e.code, r.e.name, r.e.active ? 'ACTIVE' : 'INACTIVE', r)), ...(none.pages ? [line('', UNASSIGNED, 'UNASSIGNED', none)] : [])]);
     } else {
-      downloadCsv(`page-comparison-${stamp}.csv`, ['page', 'source_type', 'followers', 'posts', 'videos', 'views', 'views_availability', 'engagement', 'follower_growth'],
-        D.pages.filter(p => S.anSel.has(p.id)).map(p => { const x = agg([p]), g = growth(p); return [p.name, p.src, p.fol ?? '', x.posts, x.videos, x.views ?? '', viewsAv(p), x.eng, g == null ? '' : g.toFixed(4)]; }));
+      downloadCsv(`page-comparison-${stamp}.csv`, ['page', 'assignee_id', 'assignee', 'source_type', 'followers', 'posts', 'videos', 'views', 'views_availability', 'engagement', 'follower_growth'],
+        D.pages.filter(p => S.anSel.has(p.id)).map(p => { const x = agg([p]), g = growth(p), e = assigneeOf(p.id); return [p.name, e?.code || '', e?.name || UNASSIGNED, p.src, p.fol ?? '', x.posts, x.videos, x.views ?? '', viewsAv(p), x.eng, g == null ? '' : g.toFixed(4)]; }));
     }
     toast('ดาวน์โหลดไฟล์ CSV แล้ว', 'success');
   },
@@ -277,6 +313,41 @@ const A = {
   anTab: a => { S.anTab = a; render(); }, anToggle: a => { S.anSel.has(a) ? S.anSel.delete(a) : S.anSel.add(a); render(); },
   anAll: () => { S.anSel = S.anSel.size === D.pages.length ? new Set() : new Set(D.pages.map(p => p.id)); render(); }, anChart: a => { S.anChart = a; render(); },
   pdTab: a => { S.pdTab = a; render(); }, pageVideos: a => { S.f['vi.page'] = a; nav('videos'); },
+  /* employees & page assignment */
+  empTab: a => { S.empTab = a; render(); },
+  openEmp: a => nav('emp-' + a),
+  empAdd: () => { S.pop = null; S.modal = { kind: 'emp', name: '', code: '', note: '' }; render(); setTimeout(() => document.getElementById('em-name')?.focus(), 0); },
+  empEdit: a => { const e = empOf(a); S.modal = { kind: 'emp', id: a, name: e.name, code: e.code, note: e.note }; render(); },
+  empSave: async () => {
+    const m = S.modal;
+    if (!m.name.trim()) { m.err = 'กรุณาใส่ชื่อพนักงาน'; render(); return; }
+    if (m.id && !m.code.trim()) { m.err = 'กรุณาใส่รหัสพนักงาน'; render(); return; }
+    m.busy = true; m.err = ''; render();
+    try {
+      const r = await api(m.id ? `/api/employees/${m.id}` : '/api/employees', { method: m.id ? 'PUT' : 'POST', body: { name: m.name, code: m.code, note: m.note } });
+      S.modal = null; toast(m.id ? 'บันทึกการแก้ไขแล้ว' : `เพิ่ม ${r.employee.name} (${r.employee.code}) แล้ว`, 'success');
+      await load({ quiet: true });
+    } catch (e) { m.busy = false; m.err = e.message; render(); }
+  },
+  empToggle: a => {
+    const e = empOf(a), n = D.pages.filter(p => curAsg(p.id)?.emp === a).length;
+    if (!e.active) return api(`/api/employees/${a}/activate`, { method: 'POST' }).then(() => { toast(`เปิดใช้งาน ${e.name} แล้ว`, 'success'); return load({ quiet: true }); });
+    confirmDialog(`ปิดใช้งาน ${e.name}?`, n ? `${e.name} ดูแลอยู่ ${n} เพจ เพจเหล่านี้จะเป็น "ยังไม่กำหนด" ตั้งแต่วันนี้ ผลงานย้อนหลังของ ${e.name} ยังเก็บไว้ครบ และเปิดใช้งานใหม่ได้ภายหลัง` : `ผลงานย้อนหลังยังเก็บไว้ครบ และเปิดใช้งานใหม่ได้ภายหลัง`, 'ปิดใช้งาน', async () => {
+      const r = await api(`/api/employees/${a}/deactivate`, { method: 'POST' });
+      toast(`ปิดใช้งาน ${e.name} แล้ว${r.unassigned ? ` · ${r.unassigned} เพจเป็น "ยังไม่กำหนด"` : ''}`, 'success');
+      await load({ quiet: true });
+    });
+  },
+  empDelete: a => { const e = empOf(a); confirmDialog(`ลบ ${e.name}?`, 'ลบชื่อนี้ออกจากระบบ (ทำได้เพราะยังไม่เคยดูแลเพจ)', 'ลบ', async () => { await api(`/api/employees/${a}`, { method: 'DELETE' }); toast(`ลบ ${e.name} แล้ว`, 'success'); if (S.route === 'emp-' + a) nav('employees'); await load({ quiet: true }); }); },
+  empUnassigned: () => { S.pmTab = 'all'; S.f['pm.emp'] = 'none'; nav('pages'); },
+  pmUnassigned: () => { S.f['pm.emp'] = 'none'; tst('pages').page = 1; render(); },
+  assignOpen: a => openAssign([a]),
+  assignMulti: a => openAssign(a === 'unassigned' ? D.pages.filter(p => !curAsg(p.id)).map(p => p.id) : a.split(','), { multi: true }),
+  assignForEmp: a => openAssign([], { multi: true, emp: a }),
+  asgToggle: a => { const s = S.modal.pages; s.has(a) ? s.delete(a) : s.add(a); clampAsgDate(); render(); },
+  asgUnassigned: () => { D.pages.filter(p => !curAsg(p.id)).forEach(p => S.modal.pages.add(p.id)); clampAsgDate(); render(); },
+  asgQuick: a => { S.modal.date = quickDate(a, [...S.modal.pages]); render(); },
+  assignSave: () => saveAssign(),
   /* connection wizard */
   wizConnect: () => { location.href = '/api/meta/connect'; },
   wizToggle: a => { const s = S.wiz.sel; s.has(a) ? s.delete(a) : s.add(a); render(); },
@@ -288,7 +359,7 @@ const A = {
     const w = S.wiz; w.busy = true; w.err = null; render();
     try {
       const { pages } = await api('/api/meta/select-pages', { method: 'POST', body: { pending: w.pending, pageIds: [...w.sel] } });
-      Object.assign(w, { step: 4, busy: false, total: pages.length, done: 0, items: 0, failed: [] });
+      Object.assign(w, { step: 4, busy: false, total: pages.length, done: 0, items: 0, failed: [], created: pages.map(p => p.id) });
       render();
       for (const p of pages) {
         try { const r = await api('/api/sync/run', { method: 'POST', body: { pageId: p.id } }); if (r.ok) w.items += r.items || 0; else w.failed.push(`${p.name}: ${r.message}`); }
@@ -296,6 +367,7 @@ const A = {
         w.done++; if (S.route === 'connection') render();
       }
       await load({ quiet: true });
+      w.ready = true; render(); // the assign banner needs the new pages in D.pages
       toast(`เชื่อมต่อ ${pages.length} เพจสำเร็จ`, 'success');
     } catch (e) { w.busy = false; w.err = e.message; render(); }
   },
@@ -427,12 +499,14 @@ document.addEventListener('input', e => {
         if (c) c.textContent = el.value.length.toLocaleString('th-TH') + ' ตัวอักษร';
       }
     }
+    else if (m.kind === 'assign') { m[el.dataset.m] = el.value; if (['emp', 'q', 'newName'].includes(el.dataset.m)) render(); }
     else { m[el.dataset.m] = el.value; if (el.dataset.m === 'input' && (m.preview || m.manual || m.err)) { m.preview = null; m.manual = false; m.err = ''; render(); } }
   }
 });
 document.addEventListener('change', e => {
   if (e.target.id === 'cmp-file') { addFiles([...e.target.files]); e.target.value = ''; }
   else if (S.modal?.kind === 'compose' && e.target.dataset.m && ['at', 'link'].includes(e.target.dataset.m)) render();
+  else if (S.modal?.kind === 'assign' && e.target.dataset.m === 'date') render();
 });
 document.addEventListener('submit', async e => {
   if (e.target.id !== 'loginForm') return;

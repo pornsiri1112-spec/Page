@@ -7,10 +7,11 @@ export const S = {
   dashMetric: 'views', dashPage: 'all', pmTab: 'all', vMode: 'grid', anTab: 'overview', anSel: null, anMetric: 'engagement', anChart: 'bar',
   calView: 'month', calCur: new Date(), calPage: 'all', pdTab: 'overview', wiz: { step: 1 }, loginErr: '', loginBusy: false, loadErr: null,
 };
-export const D = { user: null, pages: [], posts: [], conns: [], cal: [], sched: [], demo: false, metaConfigured: false, media: 'none', schedule: { minMinutes: 10, maxDays: 29 }, today: new Date() };
+export const D = { user: null, pages: [], posts: [], conns: [], cal: [], sched: [], emps: [], asg: [], demo: false, metaConfigured: false, media: 'none', schedule: { minMinutes: 10, maxDays: 29 }, today: new Date() };
 
 export const dOf = i => { const d = new Date(D.today); d.setDate(d.getDate() - (TODAY_I - i)); return d; };
 const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TODAY_I - Math.round((D.today - x) / 864e5); };
+export const idxOf = ymd => dayIdx(ymd + 'T00:00:00');   // 'YYYY-MM-DD' → day index (may fall outside 0..DAYS-1)
 
 export function ingest(b) {
   const [y, m, d] = b.today.split('-').map(Number);
@@ -68,6 +69,12 @@ export function ingest(b) {
     by: x.created_by_name, editedBy: x.updated_by_name,
   }));
   D.sched.forEach(x => { x.date = x.at || x.published || x.created; });
+  D.emps = (b.employees || []).map(e => ({ id: e.id, code: e.code, name: e.name, note: e.note || '', active: e.active, demo: e.is_demo,
+    created: new Date(e.created_at), deactivated: e.deactivated_at ? new Date(e.deactivated_at) : null }));
+  // start is the first credited day, end the first day no longer credited (null = current); si/ei are day indexes
+  D.asg = (b.assignments || []).filter(a => byId.has(a.page_id)).map(a => ({ id: a.id, page: a.page_id, emp: a.employee_id, start: a.start_date, end: a.end_date,
+    si: idxOf(a.start_date), ei: a.end_date ? idxOf(a.end_date) : Infinity, note: a.note || '', by: a.assigned_by_name, endBy: a.ended_by_name,
+    created: new Date(a.created_at), ended: a.ended_at ? new Date(a.ended_at) : null }));
   if (!S.anSel) S.anSel = new Set(D.pages.map(p => p.id));
   else S.anSel = new Set([...S.anSel].filter(id => byId.has(id)));
 }

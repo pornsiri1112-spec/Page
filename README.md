@@ -1,6 +1,6 @@
 # Page Management · Social Media Control Center
 
-ระบบดูแลเพจ Facebook แบบครบวงจร: ดูภาพรวมทุกเพจ, นับวิดีโอ/Reels ที่ลง, ตรวจสอบโพสต์ ยอดวิวรายโพสต์ และ**สร้าง/ตั้งเวลาโพสต์** (ข้อความ, รูปเดียว/หลายรูป, วิดีโอ, Reels)
+ระบบดูแลเพจ Facebook แบบครบวงจร: ดูภาพรวมทุกเพจ, นับวิดีโอ/Reels ที่ลง, ตรวจสอบโพสต์ ยอดวิวรายโพสต์, **สร้าง/ตั้งเวลาโพสต์** (ข้อความ, รูปเดียว/หลายรูป, วิดีโอ, Reels) และ**ติดตามผลงานพนักงานที่รับผิดชอบแต่ละเพจ**
 คนในทีมเข้าดูด้วยอีเมลและรหัสผ่าน **ไม่ต้องอยู่ในเพจ และไม่ต้องล็อกอิน Facebook**
 แอดมินเพจเชื่อมต่อกับ Meta แค่ครั้งเดียว แล้วระบบจะดึงข้อมูลเองทุกชั่วโมง
 
@@ -16,6 +16,7 @@
 5. [ซิงก์อัตโนมัติทุกชั่วโมง](#5-ซิงก์อัตโนมัติทุกชั่วโมง)
 6. [การเชื่อมต่อเพจ 3 แบบ](#6-การเชื่อมต่อเพจ-3-แบบ)
 6.1 [ตั้งเวลาโพสต์](#61-ตั้งเวลาโพสต์)
+6.2 [พนักงานและผู้รับผิดชอบเพจ](#62-พนักงานและผู้รับผิดชอบเพจ)
 7. [พัฒนาในเครื่อง (local)](#7-พัฒนาในเครื่อง)
 8. [โครงสร้างโค้ด](#8-โครงสร้างโค้ด)
 9. [API](#9-internal-api)
@@ -138,6 +139,50 @@ Token ไม่ผูกกับคนที่เข้ามาดู ถ้�
 - **ไฟล์:** เบราว์เซอร์อัปโหลดตรงไปที่ Vercel Blob (ไม่ผ่าน function จึงส่งวิดีโอใหญ่ได้ถึง 1GB) โดยโหลดไลบรารีอัปโหลดของ Vercel จาก `esm.sh` ตอนเลือกไฟล์ · ไฟล์ถูกลบอัตโนมัติ 2 วันหลังเผยแพร่หรือเมื่อยกเลิก
   ตอนพัฒนาในเครื่องไฟล์เก็บที่ `./uploads` (แต่ Meta ดึงไฟล์จาก localhost ไม่ได้ ต้องทดสอบโพสต์จริงบน Vercel)
 
+### 6.2 พนักงานและผู้รับผิดชอบเพจ
+
+ส่วนนี้ใช้ตรวจสถิติและติดตามผลงานเท่านั้น ไม่ได้ตรวจรายชื่อแอดมินเพจ ไม่ตอบแชต และไม่จัดการโฆษณา
+
+- **รายชื่อพนักงาน** (เมนู **พนักงาน → รายชื่อพนักงาน**)
+  - บริษัทตั้งชื่อเอง (เช่น "พนักงาน A" หรือชื่อจริง) และมี **รหัสพนักงาน (Employee ID)** ไว้อ้างอิงภายใน
+  - เว้นรหัสว่างได้ ระบบจะสร้าง `EMP-001`, `EMP-002`, ... ให้
+  - ไม่ผูกกับบัญชี Facebook
+  - **ปิดใช้งาน** แทนการลบ เพจที่คนนั้นดูแลอยู่จะเป็น "ยังไม่กำหนด" ตั้งแต่วันนั้น แต่ผลงานย้อนหลังยังอยู่ครบ และเปิดใช้งานใหม่ได้
+  - **ลบ** ได้เฉพาะชื่อที่ยังไม่เคยดูแลเพจ (เช่น ชื่อที่เพิ่มผิด)
+- **กำหนดผู้รับผิดชอบ:** 1 เพจมีผู้รับผิดชอบหลัก 1 คน · 1 คนดูแลได้หลายเพจ · เปลี่ยนได้ตลอด · เลือก "ยังไม่กำหนด" ได้
+  - **ทำได้จาก:**
+    - คอลัมน์ **ผู้รับผิดชอบ** ในหน้าจัดการเพจ
+    - แท็บ **ผู้รับผิดชอบ** ใน Page Detail
+    - ปุ่ม **กำหนดผู้รับผิดชอบ** (เลือกหลายเพจพร้อมกัน)
+    - ทันทีหลังเชื่อมต่อเพจใหม่เสร็จ
+  - เลือกพนักงานจากรายชื่อ หรือกด **+ เพิ่มพนักงานใหม่** ได้ในหน้าต่างเดียวกัน
+  - **วันที่เริ่มรับผิดชอบ** (ค่าเริ่มต้นคือวันนี้) ย้อนหลังได้ แต่ต้องไม่ก่อนช่วงที่มีผู้รับผิดชอบบันทึกไว้แล้ว และต้องไม่เกินวันนี้
+- **ประวัติ:** ทุกการเปลี่ยนแปลงเก็บเป็นช่วงในตาราง `page_assignments` พร้อมชื่อผู้บันทึก ดูได้ที่ Page Detail → ผู้รับผิดชอบ และในหน้าของพนักงานแต่ละคน
+  - `start_date` คือวันแรกที่นับให้
+  - `end_date` คือวันแรกที่ไม่นับแล้ว
+- **การนับผลงาน:** ผลงานแต่ละวันนับให้ **ผู้ที่รับผิดชอบเพจในวันนั้น** ได้แก่ ยอดวิวรายวันของเพจ, โพสต์ (นับตามวันเผยแพร่) และผู้ติดตามที่เพิ่มหรือลด
+  - เปลี่ยนจาก A เป็น B: ผลงานก่อนวันที่เปลี่ยนยังเป็นของ A
+  - วันที่ไม่มีผู้รับผิดชอบ รายงานแยกเป็น "ช่วงที่ไม่มีผู้รับผิดชอบ"
+- **พนักงาน → ผลงานพนักงาน** สรุปเป็นรายเดือน, Export CSV ได้, กดชื่อเพื่อดูรายละเอียดและกราฟรายเดือน ตัวชี้วัดคิดดังนี้
+
+| ตัวชี้วัด | วิธีคิด |
+|---|---|
+| จำนวนเพจที่รับผิดชอบ | เพจที่รับผิดชอบอย่างน้อย 1 วันในเดือนนั้น (แสดงจำนวนที่ดูแลอยู่ตอนนี้ด้วย) |
+| ยอดวิวรวม | ยอดวิวรายวันของเพจ รวมเฉพาะวันที่รับผิดชอบ (เฉพาะเพจ Authorized ที่มีสิทธิ์ Insights) |
+| ยอดวิวเฉลี่ยต่อเพจ | ยอดวิวรวม ÷ จำนวนเพจที่มีข้อมูลยอดวิว |
+| ยอดวิวเฉลี่ยต่อโพสต์ | ยอดวิวล่าสุดของโพสต์ที่เผยแพร่ในวันที่รับผิดชอบ ÷ จำนวนโพสต์ที่มียอดวิว |
+| จำนวนโพสต์ | โพสต์ที่เผยแพร่ในวันที่รับผิดชอบ |
+| จำนวนผู้ติดตาม | ผู้ติดตาม ณ วันสุดท้ายของเดือน รวมเฉพาะเพจที่รับผิดชอบในวันนั้น |
+| ผู้ติดตามเพิ่ม/ลด | ผู้ติดตามวันสุดท้ายที่รับผิดชอบ − ผู้ติดตามก่อนวันแรกที่รับผิดชอบในเดือนนั้น (รวมทุกเพจ) |
+| การเติบโตเทียบเดือนก่อน | ยอดวิวรวมเทียบเดือนก่อน เดือนปัจจุบันเทียบจำนวนวันเท่ากัน (เช่น 1–9 ธ.ค. เทียบ 1–9 พ.ย.) |
+
+- **แสดงชื่อผู้รับผิดชอบที่:**
+  - ตารางจัดการเพจ (กรองตามพนักงาน หรือเฉพาะ "ยังไม่กำหนด")
+  - Page Detail
+  - Dashboard (Top Performing Pages, การ์ดผลงานพนักงาน, การ์ดผู้รับผิดชอบเพจ)
+  - Analytics → Page Comparison
+  - ไฟล์ CSV เปรียบเทียบเพจ
+
 ## 7. พัฒนาในเครื่อง
 
 ```bash
@@ -150,7 +195,8 @@ npm run dev               # http://localhost:3000
 npm run seed:demo:remove  # ลบข้อมูลตัวอย่างก่อนใช้งานจริง (ข้อมูลจริงไม่ถูกแตะ)
 ```
 
-ทดสอบ flow ของ Meta ทั้งหมด (connect → เลือกเพจ → sync → invite → token หลุด → disconnect) กับ Graph API จำลอง:
+ทดสอบ flow ของ Meta ทั้งหมด (connect → เลือกเพจ → sync → invite → token หลุด → disconnect) กับ Graph API จำลอง รวมถึง API พนักงานและผู้รับผิดชอบเพจ
+(ส่วน `test/perf.test.mjs` คือ unit test ของการนับผลงานพนักงาน ไม่ต้องใช้ฐานข้อมูล):
 
 ```bash
 TEST_DATABASE_URL=postgres://postgres@localhost:5432/pm_test npm test   # ⚠ ล้างฐานข้อมูลนี้ทุกครั้ง
@@ -165,7 +211,7 @@ server/meta.js          Graph API client (appsecret_proof, batch, pagination, me
 server/sync.js          ดึงเพจ/โพสต์/วิดีโอ/เมตริก → ฐานข้อมูล
 server/routes.js        Internal API ทั้งหมด (สเปก Part 6)
 server/publish.js       โพสต์/ตั้งเวลาโพสต์ไป Meta, ยกเลิก, ตรวจสถานะ
-db/schema.sql           12 ตารางตามสเปก Part 7 + connect_invites, pending_connections
+db/schema.sql           12 ตารางตามสเปก Part 7 + connect_invites, pending_connections, employees, page_assignments
 public/index.html       แอปหลัก
 public/connect.html     หน้าลิงก์เชิญสำหรับเจ้าของเพจ
 public/request.html     ฟอร์มขอเชื่อมต่อ + หน้าติดตามสถานะของเจ้าของเพจ
@@ -173,9 +219,11 @@ public/app.css          Design tokens + components (สเปก Part 1)
 public/js/components.js Shared components 20 ตัว (AppSidebar, KPIStatCard, DataTable, ...)
 public/js/screens.js    Screen 00–08
 public/js/publishing.js หน้าสร้างโพสต์ และรายละเอียดโพสต์ตั้งเวลา
+public/js/employees.js  หน้าพนักงาน, หน้าต่างกำหนดผู้รับผิดชอบ, แท็บผู้รับผิดชอบใน Page Detail
+public/js/perf.js       นับผลงานพนักงานตามช่วงที่รับผิดชอบ (ไม่มี DOM, มี unit test)
 public/js/main.js       routing, actions, data loading, อัปโหลดไฟล์
 scripts/                migrate, user, keys, seed-demo, dev-server
-test/                   integration test กับ Graph API จำลอง
+test/                   integration test กับ Graph API จำลอง + unit test การนับผลงาน
 ```
 
 ## 9. Internal API
@@ -187,15 +235,17 @@ test/                   integration test กับ Graph API จำลอง
 | Auth | `POST /api/auth/login` · `POST /api/auth/logout` · `GET /api/auth/session` |
 | Access requests | `POST /api/access-requests` (สาธารณะ) · `GET /api/access-requests/status?t=` (สาธารณะ) · `GET /api/access-requests` · `POST /api/access-requests/:id/add-tester` · `POST /api/access-requests/:id/tester-done` · `POST /api/access-requests/:id/approve` · `POST /api/access-requests/:id/reject` · `DELETE /api/access-requests/:id` |
 | Meta | `GET /api/meta/connect` · `GET /api/meta/callback` · `GET /api/meta/pending/:id` · `POST /api/meta/select-pages` · `GET /api/meta/connections` · `POST /api/meta/reconnect` · `POST /api/meta/connections/:id/disconnect` · `POST /api/meta/invites` · `GET /api/meta/invite-check` |
-| Pages | `GET /api/pages` · `POST /api/pages/public/validate` · `POST /api/pages/public` · `GET /api/pages/:id` · `DELETE /api/pages/:id` · `POST /api/pages/:id/sync` |
+| Pages | `GET /api/pages` (มี `assignee_id`, `assignee_code`, `assignee_name`, `assigned_since`) · `POST /api/pages/public/validate` · `POST /api/pages/public` · `GET /api/pages/:id` · `DELETE /api/pages/:id` · `POST /api/pages/:id/sync` |
 | Posts | `GET /api/posts` · `GET /api/posts/:id` · `GET /api/posts/:id/metrics` |
 | Videos | `GET /api/videos` · `GET /api/videos/:id` |
 | Analytics | `GET /api/analytics/overview` · `/pages` · `/posts` · `/videos` (`?days=30`) |
 | Calendar | `GET /api/calendar` · `POST /api/calendar` · `PUT /api/calendar/:id` · `DELETE /api/calendar/:id` |
 | Scheduled posts | `GET /api/scheduled` · `POST /api/scheduled` (`pageIds[]`, `kind`, `message`, `link_url`, `title`, `media[]`, `scheduled_at` หรือ `null` = ทันที) · `PUT /api/scheduled/:id` · `POST /api/scheduled/:id/cancel` · `POST /api/scheduled/:id/retry` · `POST /api/scheduled/check` · `GET /api/scheduled/:id/logs` |
+| Employees | `GET /api/employees` · `POST /api/employees` (`name`, `code?`, `note?`) · `PUT /api/employees/:id` · `POST /api/employees/:id/deactivate` · `POST /api/employees/:id/activate` · `DELETE /api/employees/:id` (เฉพาะคนที่ยังไม่มีประวัติ) |
+| Page assignment | `GET /api/assignments?page=` หรือ `?employee=` · `POST /api/assignments` (`page_ids[]`, `employee_id` หรือ `null` = ยังไม่กำหนด หรือ `new_employee {name, code?}`, `start_date?` ค่าเริ่มต้นวันนี้, `note?`) ทุกเพจสำเร็จพร้อมกัน หรือไม่เปลี่ยนเลย |
 | Media | `POST /api/media/blob-token` (Vercel Blob client upload) · `POST /api/media/upload` (เฉพาะ local) |
 | Sync | `GET /api/sync/status` · `POST /api/sync/run` (session หรือ `Authorization: Bearer $CRON_SECRET`) · `GET /api/cron/sync` |
-| อื่นๆ | `GET /api/bootstrap` (ข้อมูลทั้งหมดที่แดชบอร์ดใช้) · `GET /api/health` |
+| อื่นๆ | `GET /api/bootstrap` (ข้อมูลทั้งหมดที่แดชบอร์ดใช้ รวม `employees` และ `assignments`) · `GET /api/health` |
 
 Endpoint เหล่านี้เป็นของเว็บเรา ไม่ใช่ Meta Graph API โดยตรง
 
@@ -210,3 +260,7 @@ Endpoint เหล่านี้เป็นของเว็บเรา ไ�
 - **ตั้งเวลาโพสต์ยังไม่ได้ทดสอบกับ Meta จริง** (ผ่านการทดสอบกับ Graph API จำลองทุกประเภทโพสต์) โดยเฉพาะ Reels ที่ Meta มีเงื่อนไขไฟล์เข้มงวด (แนวตั้ง 9:16, 3–90 วินาที)
 - เพจ **Public** ตั้งเวลาโพสต์ไม่ได้
 - **ลืมรหัสผ่าน:** ยังไม่มีระบบส่งอีเมล ผู้ดูแลรีเซ็ตด้วย `npm run user:password`
+- **ผลงานพนักงาน:**
+  - คำนวณจากข้อมูล 180 วันล่าสุดที่แดชบอร์ดโหลด จึงเลือกเดือนย้อนหลังได้ภายในช่วงนี้
+  - เพจ Public ไม่มียอดวิว จึงนับได้เฉพาะโพสต์และผู้ติดตาม
+- **ยอดเข้าถึง (Reach) ยังไม่ได้เก็บ:** Meta เลิกใช้เมตริก reach แบบเดิมแล้ว ตัวแทนคือ `page_total_media_view_unique` (ต้องใช้สิทธิ์ ANALYZE เหมือนยอดวิว) ถ้าต้องการให้เพิ่มในการซิงก์
