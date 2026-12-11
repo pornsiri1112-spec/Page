@@ -18,6 +18,8 @@ if (process.argv.includes('--remove')) { await remove(); await sql.end(); proces
 await remove();
 
 let s = 11;
+// R2 drives only the report metrics, so adding them left the rest of the demo data unchanged
+let s2 = 7; const R2 = () => (s2 = s2 * 16807 % 2147483647) / 2147483647;
 const R = () => (s = s * 16807 % 2147483647) / 2147483647, ri = (a, b) => Math.floor(a + R() * (b - a + 1)), pick = a => a[Math.floor(R() * a.length)];
 const DAYS = 120, today = new Date(); today.setHours(0, 0, 0, 0);
 const dayDate = i => { const d = new Date(today); d.setDate(d.getDate() - (DAYS - 1 - i)); return d; };
@@ -35,6 +37,7 @@ const PAGES = [
   ['สมาร์ทโฮมไทย', 'AUTHORIZED', 'SYNC_FAILED', 1, 38200, 9000, .4, ['รีวิวกล้องวงจรปิด', 'ตั้งค่าไฟอัจฉริยะ', 'ประตูดิจิทัลรุ่นใหม่', 'เซนเซอร์ประหยัดไฟ', 'ปลั๊กอัจฉริยะ']],
   ...['ทีมขายภาคเหนือ', 'ทีมขายภาคอีสาน', 'ทีมขายภาคใต้', 'ทีมขายกรุงเทพฯ', 'ทีมขายภาคตะวันออก', 'ทีมขายภาคกลาง', 'ทีมขายออนไลน์'].map((n, k) =>
     [n + ' (พนักงาน)', 'PUBLIC', 'PUBLIC', null, ri(8000, 90000), 0, .45, ['รีวิวสินค้าใหม่', 'โปรโมชันประจำสัปดาห์', 'ไลฟ์ขายของคืนนี้', 'ลูกค้ารีวิว', 'เปิดตัวสินค้า', 'ถาม-ตอบสินค้า']]),
+  ['เรื่องเล่ายามดึก', 'AUTHORIZED', 'CONNECTED', 0, 85, 0, 0, []], // new page: no clips yet
 ];
 
 let nPosts = 0;
@@ -58,13 +61,24 @@ for (const [name, src, status, conn, fol, base, vid, topics] of PAGES) {
   for (let i = 0; i < failCut; i++) {
     const d = iso(dayDate(i)), wk = [.9, .85, .95, 1, 1.05, 1.25, 1.2][dayDate(i).getDay()];
     pm.push({ page_id: p.id, metric_date: d, source_type: src, metric_name: 'page_followers', metric_value: Math.round(fols[i] * k), metric_definition: 'จำนวนผู้ติดตามเพจ ณ วันที่ซิงก์', availability_status: 'AVAILABLE' });
-    pm.push({ page_id: p.id, metric_date: d, source_type: src, metric_name: 'page_views', metric_value: src === 'AUTHORIZED' ? Math.round(base * (1 + i / DAYS * .5) * wk * (.75 + R() * .5)) : null,
+    const v = src === 'AUTHORIZED' ? Math.round(base * (1 + i / DAYS * .5) * wk * (.75 + R() * .5)) : null;
+    pm.push({ page_id: p.id, metric_date: d, source_type: src, metric_name: 'page_views', metric_value: v,
       metric_definition: 'ยอดวิวรวมของเพจรายวัน', availability_status: src === 'AUTHORIZED' ? 'AVAILABLE' : 'NOT_SUPPORTED' });
+    // Report metrics. The SYNC_FAILED demo page gets none, so the report shows its estimated (≈) figures.
+    if (src === 'AUTHORIZED' && status !== 'SYNC_FAILED') {
+      const v3 = Math.round(v * vid * (.55 + R2() * .2)), grow = (fols[i] - (i ? fols[i - 1] : fols[0] - fol * .1 / DAYS)) * k;
+      for (const [metric_name, metric_value, metric_definition] of [
+        ['page_follows_new', Math.max(0, Math.round(grow * (1.15 + R2() * .3))), 'ผู้ติดตามใหม่รายวัน'],
+        ['page_engagement', Math.round(v * (.012 + R2() * .012)), 'Engagement รายวันของเพจ'],
+        ['page_views_3s', v3, 'ยอดวิววิดีโอ 3 วินาทีรายวัน'],
+        ['page_watch_ms', Math.round(v3 * (9 + R2() * 14) * 1000), 'เวลารับชมวิดีโอรายวัน (มิลลิวินาที)']])
+        pm.push({ page_id: p.id, metric_date: d, source_type: src, metric_name, metric_value, metric_definition, availability_status: 'AVAILABLE' });
+    }
   }
   for (let i = 0; i < pm.length; i += 1000) await sql`insert into page_metrics ${sql(pm.slice(i, i + 1000))}`;
 
   const posts = [], plan = [];
-  for (let i = 0; i < failCut; i++) {
+  for (let i = 0; i < failCut && topics.length; i++) {
     const n = R() < .3 ? 2 : R() < .85 ? 1 : 0;
     for (let j = 0; j < n; j++) {
       const r = R(), type = r < vid * .45 ? 'reel' : r < vid ? 'video' : r < vid + .12 ? 'link' : r < .92 ? 'image' : 'text';
@@ -93,6 +107,11 @@ for (const [name, src, status, conn, fol, base, vid, topics] of PAGES) {
       }
     }
     if (isV) vrows.push({ page_id: p.id, post_id: row.id, meta_video_id: 'demo_v_' + row.id, is_reel: type === 'reel', duration_sec: type === 'reel' ? ri(12, 59) : ri(90, 900) });
+    if (isV && src === 'AUTHORIZED') { // clip lifetime metrics (Meta gives them only to the page's admins); reels under 60s have no 1-minute views
+      const seen = final.views * (1 - Math.exp(-snaps / 2.2)), v3 = Math.round(seen * (.5 + R2() * .3)), dur = vrows[vrows.length - 1].duration_sec;
+      for (const [m, val] of [['views_3s', v3], ['views_60s', type === 'reel' ? 0 : Math.round(seen * (.04 + R2() * .1))], ['watch_ms', Math.round(v3 * Math.min(dur, 6 + R2() * 30) * 1000)]])
+        mrows.push({ post_id: row.id, snapshot_date: iso(dayDate(i + snaps - 1)), source_type: src, metric_name: m, metric_value: val, metric_definition: m, availability_status: 'AVAILABLE' });
+    }
   });
   for (let i = 0; i < mrows.length; i += 2000) await sql`insert into post_metrics ${sql(mrows.slice(i, i + 2000))}`;
   if (vrows.length) await sql`insert into videos ${sql(vrows)}`;

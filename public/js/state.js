@@ -13,6 +13,7 @@ export const dOf = i => { const d = new Date(D.today); d.setDate(d.getDate() - (
 const dayIdx = dt => { const x = new Date(dt); x.setHours(0, 0, 0, 0); return TODAY_I - Math.round((D.today - x) / 864e5); };
 export const idxOf = ymd => dayIdx(ymd + 'T00:00:00');   // 'YYYY-MM-DD' → day index (may fall outside 0..DAYS-1)
 
+const DAILY_KEY = { page_views: 'v', page_follows_new: 'fn', page_engagement: 'pe', page_views_3s: 'v3', page_watch_ms: 'wt' };
 export function ingest(b) {
   const [y, m, d] = b.today.split('-').map(Number);
   D.today = new Date(y, m - 1, d);
@@ -27,7 +28,8 @@ export function ingest(b) {
       init: (r.name || '?').replace(/^(เพจ|by )/, '').trim().charAt(0) || '?', avatar: r.avatar_url, url: r.page_url, category: r.category,
       added: new Date(r.added_at), lastSync: r.last_synced_at ? new Date(r.last_synced_at) : null, error: r.last_sync_error, demo: r.is_demo,
       permMissing: src === 'AUTHORIZED' && !r.has_insights, canPublish: src === 'AUTHORIZED' && !!r.can_publish && r.status !== 'DISCONNECTED', tokenStatus: r.token_status, tokenExp: r.data_access_expires_at ? new Date(r.data_access_expires_at) : null,
-      syncing: false, daily: Array.from({ length: DAYS }, () => ({ v: null, e: 0, n: 0 })), fols: Array(DAYS).fill(null), logs: [], failCut: DAYS,
+      // daily: v views, e engagement of posts published that day, n posts, fn new follows, pe page engagement, v3 3-second video views, wt watch time (ms)
+      syncing: false, daily: Array.from({ length: DAYS }, () => ({ v: null, e: 0, n: 0, fn: null, pe: null, v3: null, wt: null })), fols: Array(DAYS).fill(null), logs: [], failCut: DAYS,
     };
     if (status === 'SYNC_FAILED' && p.lastSync) p.failCut = Math.min(DAYS, dayIdx(p.lastSync) + 1);
     byId.set(p.id, p);
@@ -36,8 +38,9 @@ export function ingest(b) {
   for (const mt of b.metrics) {
     const p = byId.get(mt.page_id), i = dayIdx(mt.d + 'T00:00:00');
     if (!p || i < 0 || i >= DAYS) continue;
-    if (mt.metric_name === 'page_views' && mt.av === 'AVAILABLE') p.daily[i].v = mt.v;
-    if (mt.metric_name === 'page_followers' && mt.av === 'AVAILABLE') p.fols[i] = mt.v;
+    if (mt.av !== 'AVAILABLE') continue;
+    if (mt.metric_name === 'page_followers') p.fols[i] = mt.v;
+    else if (DAILY_KEY[mt.metric_name]) p.daily[i][DAILY_KEY[mt.metric_name]] = mt.v;
   }
   D.posts = [];
   for (const r of b.posts) {
@@ -49,6 +52,7 @@ export function ingest(b) {
       id: r.id, ext: r.meta_post_id, page: r.page_id, day, date: new Date(r.published_at), type: r.type,
       title: msg ? msg.split('\n')[0].slice(0, 80) : `(${r.type === 'image' ? 'รูปภาพ' : 'โพสต์'}ไม่มีข้อความ)`, msg: msg || '(ไม่มีข้อความ)',
       views: r.views, viewsAv: r.views_av || 'UNAVAILABLE', reactions: r.reactions, comments: r.comments, shares: r.shares, eng,
+      v60: r.views_60s ?? null, v3: r.views_3s ?? null, wt: r.watch_ms ?? null, // clip lifetime: 1-minute views, 3-second views, watch time (ms)
       er: r.views ? eng / r.views : null, duration: r.duration_sec, thumb: r.thumbnail_url, link: r.permalink_url,
       collected: r.metrics_at ? new Date(r.metrics_at) : new Date(r.collected_at), hue: 220 + (parseInt(r.id.slice(0, 4), 16) % 110),
     };

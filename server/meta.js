@@ -119,6 +119,15 @@ export const METRICS = {
   pageViews: () => list('META_PAGE_VIEW_METRICS', 'page_media_view,page_impressions'),
   postViews: () => list('META_POST_VIEW_METRICS', 'post_media_view,post_impressions'),
   videoViews: () => list('META_VIDEO_VIEW_METRICS', 'total_video_views,blue_reels_play_count'),
+  // daily Page metrics for the per-page report
+  pageFollows: () => list('META_PAGE_FOLLOW_METRICS', 'page_daily_follows_unique,page_daily_follows'),
+  pageEngagement: () => list('META_PAGE_ENGAGEMENT_METRICS', 'page_post_engagements'),
+  pageVideoViews: () => list('META_PAGE_VIDEO_VIEW_METRICS', 'page_video_views'),
+  pageWatchTime: () => list('META_PAGE_WATCH_TIME_METRICS', 'page_video_view_time'),
+  // lifetime metrics picked by name from a clip's default /video_insights set
+  clip60s: () => list('META_CLIP_60S_METRICS', 'total_video_60s_excludes_shorter_views'),
+  clip3s: () => list('META_CLIP_3S_METRICS', 'total_video_views'),
+  clipWatch: () => list('META_CLIP_WATCH_TIME_METRICS', 'total_video_view_total_time'),
 };
 const working = {};
 export async function firstWorkingMetric(kind, tryFn) {

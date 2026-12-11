@@ -84,6 +84,9 @@ on('GET', '/api/bootstrap', async (req, res) => {
                  max(metric_value) filter (where metric_name='reactions')::float8 as reactions,
                  max(metric_value) filter (where metric_name='comments')::float8 as comments,
                  max(metric_value) filter (where metric_name='shares')::float8 as shares,
+                 max(metric_value) filter (where metric_name='views_60s')::float8 as views_60s,
+                 max(metric_value) filter (where metric_name='views_3s')::float8 as views_3s,
+                 max(metric_value) filter (where metric_name='watch_ms')::float8 as watch_ms,
                  max(last_synced_at) as metrics_at
           from (select distinct on (metric_name) metric_name, metric_value, availability_status, last_synced_at
                 from post_metrics where post_id=po.id order by metric_name, snapshot_date desc) x) m on true

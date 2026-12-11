@@ -26,7 +26,8 @@ function graphGet(path, q) {
   let m;
   if ((m = path.match(/^\/(p-\d)$/))) return { id: m[1], name: m[1] === 'p-1' ? 'เพจทดสอบหนึ่ง' : 'เพจทดสอบสอง', followers_count: m[1] === 'p-1' ? 1550 : 310, link: 'https://www.facebook.com/' + m[1], category: 'Brand', picture: { data: { url: 'https://example.com/a.png' } } };
   if ((m = path.match(/^\/(p-\d)\/insights$/))) {
-    if (q.get('metric') === 'page_media_view') return { error: { message: '(#100) The value must be a valid insights metric', type: 'OAuthException', code: 100 } };
+    // page_daily_follows_unique is "unknown" so the next name is used; page_video_view_time has no working name at all.
+    if (['page_media_view', 'page_daily_follows_unique', 'page_video_view_time'].includes(q.get('metric'))) return { error: { message: '(#100) The value must be a valid insights metric', type: 'OAuthException', code: 100 } };
     return { data: [{ name: q.get('metric'), period: 'day', values: [{ value: 100, end_time: day(2) }, { value: 150, end_time: day(1) }, { value: 175, end_time: day(0) }] }] };
   }
   if ((m = path.match(/^\/(p-\d)\/published_posts$/))) {
@@ -45,7 +46,12 @@ function graphGet(path, q) {
   if ((m = path.match(/^\/(photo\d+)$/))) return { page_story_id: 'p-1_ps' + m[1].slice(5) };
   if ((m = path.match(/^\/((?:video|reelv)\d+)$/))) return { published: true, status: { video_status: 'ready', publishing_phase: { status: 'complete' } }, permalink_url: '/p-1/videos/' + m[1] + '/' };
   if ((m = path.match(/^\/((?:vid|reel)-p-\d)$/))) return { length: 125.4, title: 'วิดีโอ', permalink_url: 'https://www.facebook.com/v/' + m[1], created_time: day(1) };
-  if ((m = path.match(/^\/((?:vid|reel)-p-\d)\/video_insights$/))) return { data: [{ values: [{ value: 777 }] }] };
+  if ((m = path.match(/^\/((?:vid|reel)-p-\d)\/video_insights$/))) {
+    if (q.get('metric')) return { data: [{ name: q.get('metric'), period: 'lifetime', values: [{ value: 777 }] }] };
+    const lt = (name, value) => ({ name, period: 'lifetime', values: [{ value }] }); // no metric → Meta's default lifetime set
+    return { data: m[1].startsWith('vid') ? [lt('total_video_impressions', 5000), lt('total_video_views', 900), lt('total_video_60s_excludes_shorter_views', 120), lt('total_video_view_total_time', 5400000)]
+      : [lt('blue_reels_play_count', 700), lt('total_video_views', 640)] };
+  }
   return { error: { message: 'Unknown path ' + path, code: 803 } };
 }
 const graphServer = http.createServer(async (req, res) => {
@@ -167,12 +173,22 @@ test('Meta connect → select → sync → invite → revoke → disconnect', { 
   assert.deepEqual(vid, { duration_sec: 125, is_reel: true });
   const pv = await sql`select metric_value::int as v from page_metrics where page_id=${pageId} and metric_name='page_views' order by metric_date`;
   assert.deepEqual(pv.map(r => r.v), [100, 150, 175], 'page views fall back to the second metric name');
+  const pm = {};
+  for (const r of await sql`select metric_name, metric_value::float8 as v, availability_status as av from page_metrics where page_id=${pageId} order by metric_date`) (pm[r.metric_name] ||= []).push(r);
+  assert.deepEqual(pm.page_follows_new.map(r => r.v), [100, 150, 175], 'new follows fall back to page_daily_follows');
+  assert.deepEqual(pm.page_engagement.map(r => r.v), [100, 150, 175]);
+  assert.deepEqual(pm.page_views_3s.map(r => r.v), [100, 150, 175]);
+  assert.deepEqual(pm.page_watch_ms.map(r => [r.v, r.av]), [[null, 'UNAVAILABLE']], 'a metric Meta refuses is stored as unavailable, never 0');
+  const clip = Object.fromEntries((await sql`select p.meta_post_id || ':' || m.metric_name as k, m.metric_value::float8 as v from post_metrics m join posts p on p.id=m.post_id where m.metric_name in ('views_60s', 'views_3s', 'watch_ms')`).map(r => [r.k, r.v]));
+  assert.deepEqual(clip, { 'p-1_1:views_60s': 120, 'p-1_1:views_3s': 900, 'p-1_1:watch_ms': 5400000, 'p-1_3:views_3s': 640 }, 'clip metrics are picked by name; missing ones are not stored');
   const [pg] = await sql`select status, followers_count::int as f from facebook_pages where id=${pageId}`;
   assert.deepEqual(pg, { status: 'CONNECTED', f: 1550 });
 
   // 5. Bootstrap returns the data and no secrets
   const boot = await call('/api/bootstrap');
   assert.equal(boot.json.posts.length, 4);
+  const bclip = boot.json.posts.find(p => p.meta_post_id === 'p-1_1') || boot.json.posts.find(p => +p.views_60s === 120);
+  assert.deepEqual([+bclip.views_60s, +bclip.views_3s, +bclip.watch_ms], [120, 900, 5400000], 'bootstrap carries clip metrics');
   assert.ok(!JSON.stringify(boot.json).includes('ptoken'));
 
   // 6. Invite link: connect without a login

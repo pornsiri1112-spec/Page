@@ -8,9 +8,10 @@ import { resetCharts, drawCharts } from './charts.js';
 import { AppSidebar, AppHeader, scrLogin, scrDashboard, scrConnection, scrPages, scrPosts, scrVideos, scrAnalytics, scrCalendar, scrDetail, Modal, Drawer, postFilter, postCols } from './screens.js';
 import { scrEmployees, scrEmployee, quickDate, empMonth, empRows, perfCols, UNASSIGNED } from './employees.js';
 import { curAsg, empOf, assigneeOf, period, perfCmp, minStartFor } from './perf.js';
+import { scrReport, rpCsv, rpText, rpStale, rpPer } from './report.js';
 
 const root = document.getElementById('root');
-const SCREENS = { dashboard: scrDashboard, connection: scrConnection, pages: scrPages, employees: scrEmployees, posts: scrPosts, videos: scrVideos, analytics: scrAnalytics, calendar: scrCalendar };
+const SCREENS = { dashboard: scrDashboard, report: scrReport, connection: scrConnection, pages: scrPages, employees: scrEmployees, posts: scrPosts, videos: scrVideos, analytics: scrAnalytics, calendar: scrCalendar };
 
 /* ---------- render ---------- */
 function render() {
@@ -298,6 +299,8 @@ const A = {
       const L = sortRows(postFilter(a === 'posts' ? 'po' : 'vi', a === 'videos'), postCols(), tst(a));
       downloadCsv(`${a}-${stamp}.csv`, ['post_id', 'page', 'source_type', 'type', 'published_at', 'message', 'views', 'views_availability', 'reactions', 'comments', 'shares', 'engagement_rate', 'url'],
         L.map(x => { const p = pg(x.page); return [x.ext, p.name, p.src, x.type, x.date.toISOString(), x.msg, x.views ?? '', x.views != null ? 'AVAILABLE' : viewsAv(p) !== 'AVAILABLE' ? viewsAv(p) : x.viewsAv, x.reactions ?? '', x.comments ?? '', x.shares ?? '', x.er == null ? '' : x.er.toFixed(4), x.link || ''] }));
+    } else if (a === 'report') {
+      downloadCsv(...rpCsv());
     } else if (a === 'employees') {
       const per = period(empMonth()), rows = sortRows(empRows(per), perfCols(), tst('emp')), none = perfCmp(null, per), num = v => (v == null ? '' : Math.round(v));
       const line = (code, name, status, r) => [code, name, status, per.key, per.days, r.pages, r.current, num(r.views), num(r.avgPage), num(r.avgPost), r.posts, num(r.followers), num(r.folChange), num(r.prev?.views), r.growth == null ? '' : r.growth.toFixed(4)];
@@ -378,6 +381,8 @@ const A = {
     render();
   },
   copyInvite: () => copyText(S.modal.url, 'inv-url'),
+  rpCopy: () => copyText(rpText(), 'rp-text'),
+  rpSync: async () => { for (const p of rpStale(rpPer())) await syncOne(p); await load({ quiet: true }); },
   reqCopyForm: () => copyText(document.getElementById('req-form-url').value, 'req-form-url'),
   reqCopy: a => copyText(document.getElementById('req-url-' + a).value, 'req-url-' + a),
   reqTester: async a => {

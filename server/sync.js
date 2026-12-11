@@ -1,7 +1,7 @@
 // Background sync: pulls pages, posts, videos and metrics from Meta into our database.
 // Each call handles one page and stays well inside a serverless time limit.
 import { db, decrypt, env, localDate } from './core.js';
-import { graph, graphAll, graphBatch, debugToken, firstWorkingMetric, publicToken, MetaError } from './meta.js';
+import { graph, graphAll, graphBatch, debugToken, firstWorkingMetric, publicToken, MetaError, METRICS } from './meta.js';
 import { checkScheduled } from './publish.js';
 
 const DEF = {
@@ -11,7 +11,18 @@ const DEF = {
   shares: 'จำนวนการแชร์ของโพสต์',
   page_followers: 'จำนวนผู้ติดตามเพจ ณ วันที่ซิงก์',
   page_views: 'ยอดวิวรวมของเพจรายวัน (Meta page views/impressions)',
+  page_follows_new: 'ผู้ติดตามใหม่รายวัน (Meta page_daily_follows_unique)',
+  page_engagement: 'Engagement รายวันของเพจ (Meta page_post_engagements)',
+  page_views_3s: 'ยอดดูวิดีโอ 3 วินาทีขึ้นไป รายวัน (Meta page_video_views)',
+  page_watch_ms: 'เวลาดูวิดีโอรวมรายวัน หน่วยมิลลิวินาที (Meta page_video_view_time)',
+  views_60s: 'ยอดดูคลิป 1 นาทีขึ้นไป สะสมตั้งแต่ลงคลิป (Meta total_video_60s_excludes_shorter_views)',
+  views_3s: 'ยอดดูคลิป 3 วินาทีขึ้นไป สะสมตั้งแต่ลงคลิป (Meta total_video_views)',
+  watch_ms: 'เวลาดูคลิปรวม หน่วยมิลลิวินาที สะสมตั้งแต่ลงคลิป (Meta total_video_view_total_time)',
 };
+// [metric kind in meta.js, our metric_name, label for the sync log]
+const DAILY = [['pageViews', 'page_views', 'ยอดวิวรายวันของเพจ'], ['pageFollows', 'page_follows_new', 'ผู้ติดตามใหม่รายวัน'],
+  ['pageEngagement', 'page_engagement', 'Engagement รายวัน'], ['pageVideoViews', 'page_views_3s', 'ยอดดูวิดีโอ 3 วินาที'], ['pageWatchTime', 'page_watch_ms', 'เวลาดูวิดีโอ']];
+const CLIP = [['clip60s', 'views_60s'], ['clip3s', 'views_3s'], ['clipWatch', 'watch_ms']];
 const POST_FIELDS = 'id,message,created_time,permalink_url,full_picture,status_type,attachments{media_type,type,target{id}},shares,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)';
 const INCREMENTAL_DAYS = 30;
 
@@ -93,6 +104,16 @@ const metricRow = (postId, source, name, value, av) => ({
   metric_value: av === 'AVAILABLE' ? value : null, metric_definition: DEF[name], availability_status: av,
 });
 
+// One statement per metric: rows for the same day are collapsed first (Postgres refuses to update a row twice).
+async function savePageMetricRows(page, source, name, values) {
+  const byDay = new Map(values.map(([date, value, av]) => [date, { page_id: page.id, metric_date: date, source_type: source, metric_name: name,
+    metric_value: av === 'AVAILABLE' ? value : null, metric_definition: DEF[name], availability_status: av }]));
+  if (!byDay.size) return;
+  const sql = db();
+  await sql`insert into page_metrics ${sql([...byDay.values()], 'page_id', 'metric_date', 'source_type', 'metric_name', 'metric_value', 'metric_definition', 'availability_status')}
+    on conflict (page_id, metric_date, metric_name) do update set metric_value=excluded.metric_value,
+      availability_status=excluded.availability_status, last_synced_at=now()`;
+}
 async function savePageMetric(page, source, name, date, value, av) {
   await db()`
     insert into page_metrics (page_id, metric_date, source_type, metric_name, metric_value, metric_definition, availability_status)
@@ -121,17 +142,19 @@ async function syncAuthorized(page, src, token, jobId, initial) {
     category=${info.category || null}, avatar_url=${info.picture?.data?.url || null} where id=${page.id}`;
   await savePageMetric(page, 'AUTHORIZED', 'page_followers', localDate(), followers, followers == null ? 'UNAVAILABLE' : 'AVAILABLE');
 
-  // daily page views
-  if (src.has_insights) {
+  // daily page metrics: views, new follows, engagement, 3-second video views, watch time.
+  // One request per metric: Meta rejects a whole request if any metric in it is unknown.
+  const insSince = Math.max(since, Math.floor(Date.now() / 1000) - 90 * 86400), insUntil = Math.floor(Date.now() / 1000);
+  for (const [kind, name, label] of DAILY) {
+    if (!src.has_insights) { await savePageMetric(page, 'AUTHORIZED', name, localDate(), null, 'PERMISSION_REQUIRED'); continue; }
     try {
-      const { result } = await firstWorkingMetric('pageViews', name =>
-        graph(`/${page.meta_page_id}/insights`, { metric: name, period: 'day', since: Math.max(since, Math.floor(Date.now() / 1000) - 90 * 86400), until: Math.floor(Date.now() / 1000) }, token));
-      for (const v of result.data?.[0]?.values || []) await savePageMetric(page, 'AUTHORIZED', 'page_views', dayOfEndTime(v.end_time), v.value, typeof v.value === 'number' ? 'AVAILABLE' : 'UNAVAILABLE');
+      const { result } = await firstWorkingMetric(kind, m => graph(`/${page.meta_page_id}/insights`, { metric: m, period: 'day', since: insSince, until: insUntil }, token));
+      await savePageMetricRows(page, 'AUTHORIZED', name, (result.data?.[0]?.values || []).map(v => [dayOfEndTime(v.end_time), v.value, typeof v.value === 'number' ? 'AVAILABLE' : 'UNAVAILABLE']));
     } catch (e) {
-      await savePageMetric(page, 'AUTHORIZED', 'page_views', localDate(), null, e.isPermission ? 'PERMISSION_REQUIRED' : 'UNAVAILABLE');
-      await log(jobId, 'WARN', 'ดึงยอดวิวรายวันของเพจไม่ได้: ' + e.message);
+      await savePageMetric(page, 'AUTHORIZED', name, localDate(), null, e.isPermission ? 'PERMISSION_REQUIRED' : 'UNAVAILABLE');
+      await log(jobId, 'WARN', `ดึง${label}ไม่ได้: ` + e.message);
     }
-  } else await savePageMetric(page, 'AUTHORIZED', 'page_views', localDate(), null, 'PERMISSION_REQUIRED');
+  }
 
   // posts
   const items = await graphAll(`/${page.meta_page_id}/published_posts`, { fields: POST_FIELDS, since, limit: 100 }, token, 1500);
@@ -140,6 +163,7 @@ async function syncAuthorized(page, src, token, jobId, initial) {
 
   // views per post, then video views for video posts that have no post-level views
   let views = new Map();
+  const clip = new Map(); // meta post id → { views_60s, views_3s, watch_ms } (lifetime)
   if (src.has_insights) {
     try { views = await batchViews('postViews', items.map(p => p.id), (id, m) => `${id}/insights?metric=${m}`, token); }
     catch (e) { await log(jobId, 'WARN', 'ดึงยอดวิวโพสต์ไม่ได้: ' + e.message); }
@@ -158,6 +182,14 @@ async function syncAuthorized(page, src, token, jobId, initial) {
           const cur = views.get(p.id);
           if ((!cur || cur.v == null) && vv.get(vids[i])?.v != null) views.set(p.id, vv.get(vids[i]));
         });
+        // Without a metric name Meta returns the clip's default set, so an unknown name can never fail the call.
+        const all = await graphBatch(vids.map(v => `${v}/video_insights`), token).catch(() => []);
+        videoPosts.forEach((p, i) => {
+          if (!all[i]?.ok) return;
+          const data = all[i].body.data || [];
+          const pick = kind => { for (const n of METRICS[kind]()) { const x = data.find(d => d.name === n)?.values?.[0]?.value; if (typeof x === 'number') return x; } return null; };
+          clip.set(p.id, Object.fromEntries(CLIP.map(([kind, name]) => [name, pick(kind)])));
+        });
         await sql`insert into videos ${sql(rows, 'page_id', 'post_id', 'meta_video_id', 'is_reel', 'title', 'duration_sec', 'permalink_url', 'published_at')}
           on conflict (meta_video_id) do update set duration_sec=excluded.duration_sec, title=excluded.title, post_id=excluded.post_id`;
       } catch (e) { await log(jobId, 'WARN', 'ดึงข้อมูลวิดีโอไม่ได้: ' + e.message); }
@@ -173,6 +205,7 @@ async function syncAuthorized(page, src, token, jobId, initial) {
     mrows.push(metricRow(id, 'AUTHORIZED', 'shares', p.shares?.count ?? 0, 'AVAILABLE')); // Meta omits "shares" when there are none
     const v = views.get(p.id);
     mrows.push(metricRow(id, 'AUTHORIZED', 'views', v?.v ?? null, src.has_insights ? (v?.av || 'UNAVAILABLE') : 'PERMISSION_REQUIRED'));
+    for (const [name, x] of Object.entries(clip.get(p.id) || {})) if (x != null) mrows.push(metricRow(id, 'AUTHORIZED', name, x, 'AVAILABLE'));
   }
   await saveMetrics(mrows);
   return items.length;
